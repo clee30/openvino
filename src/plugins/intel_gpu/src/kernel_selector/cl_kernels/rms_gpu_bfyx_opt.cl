@@ -241,7 +241,11 @@ KERNEL(rms_gpu_bfyx_opt)(
 #endif
             #if HAS_FUSED_OPS
                 FUSED_OPS;
-                normalized = FUSED_OPS_RESULT;
+                #if HAS_DYNAMIC_QUANTIZE
+                    normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
+                #else
+                    normalized = FUSED_OPS_RESULT;
+                #endif
             #endif
             vec_tmp = normalized;
 #else // SUBGROUP_BLOCK_SIZE == 1
@@ -270,7 +274,11 @@ KERNEL(rms_gpu_bfyx_opt)(
                 #if HAS_FUSED_OPS
                     LAST_DIM = subgroup_offset + get_sub_group_local_id() + (i + j) * get_sub_group_size();
                     FUSED_OPS;
-                    normalized = FUSED_OPS_RESULT;
+                    #if HAS_DYNAMIC_QUANTIZE
+                        normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
+                    #else
+                        normalized = FUSED_OPS_RESULT;
+                    #endif
                 #endif
                 #if HAS_DYNAMIC_QUANTIZE
                     max_values[j / 2] = fmax(max_values[j / 2], fabs(normalized));
@@ -335,7 +343,11 @@ KERNEL(rms_gpu_bfyx_opt)(
             LAST_DIM = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
         #endif
             FUSED_OPS;
-            normalized = FUSED_OPS_RESULT;
+            #if HAS_DYNAMIC_QUANTIZE
+                normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
+            #else
+                normalized = FUSED_OPS_RESULT;
+            #endif
         #endif
         #if HAS_DYNAMIC_QUANTIZE
             int cache_idx = i % iters_per_scale;
@@ -393,7 +405,7 @@ KERNEL(rms_gpu_bfyx_opt)(
         #if HAS_FUSED_OPS
             LAST_DIM = dq_idx;
             FUSED_OPS;
-            normalized = FUSED_OPS_RESULT;
+            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
         #endif
         #if defined(DQ_ROUND_TO_BF16)
             normalized = _convert_as_bfloat16_float(_convert_bfloat16_as_ushort(normalized));

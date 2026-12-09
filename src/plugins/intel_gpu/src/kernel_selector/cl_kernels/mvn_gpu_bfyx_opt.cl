@@ -155,7 +155,7 @@ KERNEL (mvn_gpu_bfyx_opt)(
         // The fused ops index the row through the position of the staged copy.
         const uint dq_idx = sg_offset + lane + i * SUB_GROUP_SIZE;
         FUSED_OPS;
-        dq_values[i] = TO_ACTIVATION_TYPE(FUSED_OPS_RESULT);
+        dq_values[i] = TO_ACTIVATION_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
 #   else
         dq_values[i] = TO_ACTIVATION_TYPE(ACTIVATION(result, ACTIVATION_PARAMS));
 #   endif

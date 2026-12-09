@@ -257,7 +257,9 @@ const std::vector<MVNDynamicQuantizeFusionParams> fusion_cases = {
     {{8, 1024}, -1, ov::element::f16, 64, false, false, true, true},     // gs 64
     {{8, 1024}, -1, ov::element::f16, 32, false, false, true, true},     // gs 32, two elements per lane
     {{1, 4, 8192}, -1, ov::element::f16, 32, false, false, true, true},  // 8192 row: 256 blocks per row
-    {{8, 1024}, -1, ov::element::f16, 128, false, true, true, true},     // affine post-ops in the chain
+    {{8, 1024}, -1, ov::element::f16, 128, false, true, true, true},      // affine post-ops in the chain
+    {{8, 1024}, -1, ov::element::bf16, 128, false, true, true, true},     // bf16 affine post-ops in the chain
+    {{1, 32, 1024}, -1, ov::element::bf16, 128, true, true, true, true},  // bf16 affine + precomputed reduction
     {{8, 1024}, -1, ov::element::f16, 128, false, false, false, false},  // normalize_variance=false: no fuse
     {{8, 2048}, -1, ov::element::f16, 2048, false, false, true, false},  // gs 2048: 128 cached values per item
     {{8, 1536}, -1, ov::element::f16, 48, false, false, true, true},     // gs 48 fuses

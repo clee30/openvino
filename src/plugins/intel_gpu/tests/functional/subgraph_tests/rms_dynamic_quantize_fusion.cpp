@@ -151,17 +151,19 @@ using RMSDynamicQuantizeFusionSymI8Params = std::tuple<ov::Shape,           // i
                                                        bool,                // precomputed reduction
                                                        bool,                // fusion expected
                                                        bool,                // dynamic shapes
-                                                       ov::element::Type>;  // input type
+                                                       ov::element::Type,   // input type
+                                                       bool>;               // bias post-op before DynamicQuantize
 
 class RMSDynamicQuantizeFusionSymI8 : public testing::WithParamInterface<RMSDynamicQuantizeFusionSymI8Params>,
                                       virtual public ov::test::SubgraphBaseTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<RMSDynamicQuantizeFusionSymI8Params>& info) {
-        const auto& [shape, group_size, gamma, precomputed_reduction, fusion_expected, dynamic, input_type] = info.param;
+        const auto& [shape, group_size, gamma, precomputed_reduction, fusion_expected, dynamic, input_type, post_op] = info.param;
         std::string res = "shape=" + ov::test::utils::partialShape2str({ov::PartialShape{shape}}) +
                           "_gs=" + std::to_string(group_size) +
                           "_dt=" + input_type.get_type_name() +
                           (gamma ? "_gamma" : "") +
+                          (post_op ? "_post_op" : "") +
                           (precomputed_reduction ? "_precomputed_reduction" : "") +
                           (fusion_expected ? "_fused" : "_unfused") +
                           (dynamic ? "_dynamic" : "");
@@ -187,12 +189,27 @@ protected:
         // A quantize the fused kernel cannot serve must keep the standalone node.
         EXPECT_EQ(count_dynamic_quantize(), fusion_expected ? 0u : 1u);
 
+        const auto input_type = std::get<6>(GetParam());
+        const bool post_op = std::get<7>(GetParam());
+        if (input_type == ov::element::bf16) {
+            std::string rms_precision = "not found";
+            for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
+                const auto& rt_info = node->get_rt_info();
+                const auto layer_type = rt_info.find("layerType");
+                if (layer_type != rt_info.end() &&
+                    (layer_type->second.as<std::string>() == "rms" || layer_type->second.as<std::string>() == "RMS")) {
+                    const auto precision = rt_info.find("runtimePrecision");
+                    rms_precision = precision != rt_info.end() ? precision->second.as<std::string>() : "unset";
+                }
+            }
+            EXPECT_EQ(rms_precision, "bf16") << "the rms node did not run in bf16";
+        }
+
         const auto& input_tensor = inputs.at(function->get_parameters().at(0));
         const auto& shape = input_tensor.get_shape();
         const auto row = shape.back();
         const size_t rows = input_tensor.get_size() / row;
         const size_t groups = row / group_size;
-        const auto input_type = std::get<6>(GetParam());
         const auto value_at = [&input_tensor, input_type](size_t i) -> double {
             if (input_type == ov::element::bf16) {
                 return static_cast<double>(input_tensor.data<const ov::bfloat16>()[i]);
@@ -208,6 +225,7 @@ protected:
         EXPECT_EQ(outputs[1].get_shape(), expected_scale_shape);
 
         const auto mul = gamma ? gamma_values(row) : std::vector<float>(row, 1.0f);
+        const auto bias = post_op ? post_op_bias_values(row) : std::vector<float>(row, 0.0f);
         const double scale_slack = (input_type == ov::element::bf16) ? 1e-2 : 2e-3;
         size_t mismatched = 0;
         for (size_t r = 0; r < rows; ++r) {
@@ -220,6 +238,9 @@ protected:
             const auto inverse_rms = 1.0 / std::sqrt(sum_squared / static_cast<double>(row) + 1e-6);
             for (size_t i = 0; i < row; ++i) {
                 values[i] = values[i] * inverse_rms * static_cast<double>(mul[i]);
+                if (post_op) {
+                    values[i] += static_cast<double>(bias[i]);
+                }
                 if (input_type == ov::element::bf16) {
                     values[i] = static_cast<double>(ov::bfloat16(static_cast<float>(values[i])));
                 }
@@ -301,6 +322,14 @@ private:
         return res;
     }
 
+    // Signed bias exercises both positive and negative post-op values (including negative BF16 encodings).
+    static std::vector<float> post_op_bias_values(size_t row) {
+        std::vector<float> res(row);
+        for (size_t i = 0; i < row; ++i)
+            res[i] = -1.0f + 0.25f * static_cast<float>(i % 5);
+        return res;
+    }
+
     std::shared_ptr<ov::Model> create_model(bool use_reduce_mean) const {
         const auto& shape = std::get<0>(GetParam());
         const auto row = static_cast<int64_t>(shape.back());
@@ -334,6 +363,12 @@ private:
                 ov::op::v0::Constant::create(input_type, ov::Shape{static_cast<size_t>(row)},
                                              std::vector<float>(values.begin(), values.end())))};
         }
+        if (std::get<7>(GetParam())) {
+            const auto bias = post_op_bias_values(row);
+            activation = ov::Output<ov::Node>{std::make_shared<ov::op::v1::Add>(
+                activation,
+                ov::op::v0::Constant::create(input_type, ov::Shape{static_cast<size_t>(row)}, bias))};
+        }
 
         ov::op::internal::DynamicQuantize::Attributes attributes;
         attributes.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
@@ -364,19 +399,22 @@ TEST_P(RMSDynamicQuantizeFusionSymI8, Inference) {
 // Rank 2 (F) and rank 3 (Y) are the only ranks whose row the fused kernel can address.
 // A row block of 32768 items exceeds every max work group size, so no fuse anywhere.
 const std::vector<RMSDynamicQuantizeFusionSymI8Params> sym_i8_cases = {
-    {{1, 32, 1024}, 128, true, false, true, false, ov::element::f16},       // rank 3, gamma
-    {{8, 1024}, 128, false, false, true, false, ov::element::f16},          // rank 2
-    {{1, 32, 1024}, 64, false, false, true, false, ov::element::f16},       // group 64
-    {{1, 32, 1024}, 32, false, false, true, false, ov::element::f16},       // gs 32, two elements per work item
-    {{1, 32, 1024}, 128, false, true, true, false, ov::element::f16},       // precomputed reduction
-    {{8, 3072}, 128, false, false, true, false, ov::element::f16},          // 24 sub groups, non power of two
-    {{1, 16, 1536}, 128, true, false, true, false, ov::element::f16},       // rank 3, gamma, 12 sub groups
-    {{2, 7, 1024}, 128, false, false, false, true, ov::element::f16},       // dynamic shapes: no fuse
-    {{1, 2, 65536}, 32, false, false, false, false, ov::element::f16},      // unfused: exceeds any max WG size
-    {{1, 2, 16, 1024}, 128, false, false, false, false, ov::element::f16},  // rank 4, graph only
-    {{1, 32, 1024}, 128, true, false, true, false, ov::element::bf16},      // bf16: row is stored bf16
-    {{8, 1024}, 128, false, false, true, false, ov::element::bf16},         // bf16 rank 2
-    {{1, 32, 1024}, 128, false, true, true, false, ov::element::bf16},      // bf16, precomputed reduction
+    {{1, 32, 1024}, 128, true, false, true, false, ov::element::f16, false},       // rank 3, gamma
+    {{8, 1024}, 128, false, false, true, false, ov::element::f16, false},          // rank 2
+    {{1, 32, 1024}, 64, false, false, true, false, ov::element::f16, false},       // group 64
+    {{1, 32, 1024}, 32, false, false, true, false, ov::element::f16, false},       // gs 32, two elements per work item
+    {{1, 32, 1024}, 128, false, true, true, false, ov::element::f16, false},       // precomputed reduction
+    {{8, 3072}, 128, false, false, true, false, ov::element::f16, false},          // 24 sub groups, non power of two
+    {{1, 16, 1536}, 128, true, false, true, false, ov::element::f16, false},       // rank 3, gamma, 12 sub groups
+    {{2, 7, 1024}, 128, false, false, false, true, ov::element::f16, false},       // dynamic shapes: no fuse
+    {{1, 2, 65536}, 32, false, false, false, false, ov::element::f16, false},      // unfused: exceeds any max WG size
+    {{1, 2, 16, 1024}, 128, false, false, false, false, ov::element::f16, false},  // rank 4, graph only
+    {{1, 32, 1024}, 128, true, false, true, false, ov::element::bf16, false},      // bf16: row is stored bf16
+    {{8, 1024}, 128, false, false, true, false, ov::element::bf16, false},         // bf16 rank 2
+    {{1, 32, 1024}, 128, false, true, true, false, ov::element::bf16, false},      // bf16, precomputed reduction
+    {{8, 1024}, 128, true, false, true, false, ov::element::f16, true},            // f16 + fused bias post-op
+    {{8, 1024}, 128, true, false, true, false, ov::element::bf16, true},           // bf16 + fused bias post-op
+    {{1, 32, 1024}, 128, true, true, true, false, ov::element::bf16, true},        // bf16 + fused bias + precomputed reduction
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_RMSDynamicQuantizeFusionSymI8,

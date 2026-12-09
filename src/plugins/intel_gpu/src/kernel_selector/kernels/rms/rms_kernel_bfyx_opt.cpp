@@ -34,6 +34,19 @@ namespace {
         const auto& dq_attrs = dynamic_cast<const kernel_selector::dynamic_quantize_fuse_params&>(*get_dq_it(params)->op_params).attrs;
         return dq_attrs.group_sizes.back();
     }
+
+    kernel_selector::Datatype get_last_post_op_dtype(const kernel_selector::base_params& params,
+                                                     kernel_selector::Datatype fallback_dt) {
+        auto dt = fallback_dt;
+        for (const auto& fused_op : params.fused_ops) {
+            if (fused_op.GetType() == kernel_selector::KernelType::REORDER ||
+                fused_op.GetType() == kernel_selector::KernelType::DYNAMIC_QUANTIZE) {
+                continue;
+            }
+            dt = fused_op.output_tensors[0].GetDType();
+        }
+        return dt;
+    }
 } // namespace
 
 namespace kernel_selector {
@@ -234,6 +247,8 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
         auto conf = FusedOpsConfiguration("", idx_order, "normalized", fused_output_type, 1);
         jit.Merge(MakeFusedOpsJitConstants(params, { conf }));
         if (has_dynamic_quantize) {
+            const auto dq_input_dt = get_last_post_op_dtype(params, params.inputs[0].GetDType());
+            jit.Merge(MakeTypeJitConstants(dq_input_dt, "DQ_FUSED_OUT"));
             jit.AddConstant(MakeJitConstant("HAS_DYNAMIC_QUANTIZE", "1"));
             jit.AddConstant(MakeJitConstant("OUTPUT1", get_dq_it(params)->output_tensors[1]));
             if (has_i8_dq_post_op(params)) {
@@ -249,7 +264,7 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
                     MakeJitConstant("QUANT_INPUT_MIN_ABS", "0.003h"),
                 });
                 // The unfused pair stores the row as bf16 and the quantize reads it back.
-                if (params.inputs[0].GetDType() == Datatype::BF16) {
+                if (dq_input_dt == Datatype::BF16) {
                     jit.AddConstant(MakeJitConstant("DQ_ROUND_TO_BF16", "1"));
                 }
                 // The asymmetric weight path needs the i32 sum of each block's quantized values.

@@ -23,6 +23,19 @@ bool has_dynamic_quantize_post_op(const kernel_selector::mvn_params& params) {
     return get_dq_it(params) != params.fused_ops.end();
 }
 
+kernel_selector::Datatype get_last_post_op_dtype(const kernel_selector::base_params& params,
+                                                 kernel_selector::Datatype fallback_dt) {
+    auto dt = fallback_dt;
+    for (const auto& fused_op : params.fused_ops) {
+        if (fused_op.GetType() == kernel_selector::KernelType::REORDER ||
+            fused_op.GetType() == kernel_selector::KernelType::DYNAMIC_QUANTIZE) {
+            continue;
+        }
+        dt = fused_op.output_tensors[0].GetDType();
+    }
+    return dt;
+}
+
 // Quantization block length along the innermost (normalized) axis.
 size_t get_quant_group_size(const kernel_selector::mvn_params& params) {
     const auto& dq = *get_dq_it(params);
@@ -253,9 +266,10 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
         }
     }
     const bool has_dynamic_quantize = has_dynamic_quantize_post_op(params);
+    const auto dq_input_dt = has_dynamic_quantize ? get_last_post_op_dtype(params, params.inputs[0].GetDType()) : params.inputs[0].GetDType();
     // ACTIVATION is the type the unfused pair normalizes in, never the storage type.
     // For bf16 that is wider than the stored row, so DQ_ROUND_TO_BF16 rounds it back.
-    auto activation_dt = GetActivationType(params);
+    auto activation_dt = (has_dynamic_quantize && dq_input_dt == Datatype::BF16) ? Datatype::F32 : GetActivationType(params);
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
 
     if (!params.fused_ops.empty()) {
@@ -329,8 +343,9 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
                 MakeJitConstant("ITEMS_NUM", dispatchData.itemsNum),
                 MakeJitConstant("BLOCKS_PER_SUB_GROUP", dispatchData.itemsNum / items_per_block),
             });
+            jit.Merge(MakeTypeJitConstants(dq_input_dt, "DQ_FUSED_OUT"));
             // The unfused pair stores the row as bf16 and the quantize reads it back.
-            if (params.inputs[0].GetDType() == Datatype::BF16) {
+            if (dq_input_dt == Datatype::BF16) {
                 jit.AddConstants({MakeJitConstant("DQ_ROUND_TO_BF16", "1")});
             }
             // Precomputed reduction feeds the FC path's weight zero-point compensation.
