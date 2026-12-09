@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <utility>
@@ -19,8 +20,22 @@ namespace {
 constexpr size_t RowReduceRank = 4;
 constexpr size_t RowReduceMaxSrcRows = 8192;
 constexpr size_t RowReduceMaxScanToWorkRatio = 2;
+constexpr size_t RowReduceColsPerWg = 4096;
 constexpr size_t RowReduceMaxLws = 256;
 constexpr size_t RowReduceMinLws = 8;
+
+size_t GetNumColGroups(size_t cols) {
+    return (cols - 1) / RowReduceColsPerWg + 1;
+}
+
+size_t GetRowReduceLws(const scatter_elements_update_params& params) {
+    const size_t tile_cols = std::min(params.outputs[0].Feature().v, RowReduceColsPerWg);
+    size_t lws_x = RowReduceMaxLws;
+    while (lws_x > RowReduceMinLws && (lws_x > tile_cols || (params.engineInfo.maxWorkGroupSize > 0 && lws_x > params.engineInfo.maxWorkGroupSize))) {
+        lws_x /= 2;
+    }
+    return lws_x;
+}
 }  // namespace
 
 bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_params& params) {
@@ -69,7 +84,7 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     const size_t rows = output.Batch().v;
     const size_t cols = output.Feature().v;
     const size_t src_rows = indices.Batch().v;
-    if (rows == 0 || cols == 0 || src_rows == 0) {
+    if (rows == 0 || cols == 0 || src_rows == 0 || rows > std::numeric_limits<uint32_t>::max() || cols > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
     if (data.Batch().v != rows || indices.Batch().v != updates.Batch().v) {
@@ -78,12 +93,17 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     if (output.Feature().v != updates.Feature().v || output.Feature().v != data.Feature().v) {
         return false;
     }
-    // Every work-group scans the whole source-row list, so the scan cost rows * src_rows has to stay
-    // proportional to the element work cols * (rows + src_rows) of the layer.
+    // Every work-group scans the whole source-row list, so the total scan cost across all work-groups
+    // has to stay proportional to the element work cols * (rows + src_rows) of the layer.
     if (src_rows > RowReduceMaxSrcRows || rows > std::numeric_limits<size_t>::max() / RowReduceMaxSrcRows) {
         return false;
     }
-    const size_t scan_cost = rows * src_rows;
+    const size_t num_col_groups = GetNumColGroups(cols);
+    const size_t row_scans = rows * src_rows;
+    if (num_col_groups > std::numeric_limits<size_t>::max() / row_scans) {
+        return false;
+    }
+    const size_t scan_cost = num_col_groups * row_scans;
     const size_t work_per_col = RowReduceMaxScanToWorkRatio * (rows + src_rows);
     if (cols <= std::numeric_limits<size_t>::max() / work_per_col && scan_cost > cols * work_per_col) {
         return false;
@@ -138,8 +158,9 @@ bool ScatterElementsUpdateKernelRowReduce::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    // The per-work-group list of contributing source rows lives in local memory.
-    const size_t rows_local_mem = params.inputs[1].Batch().v * sizeof(int) + sizeof(int);
+    // Per-work-group local memory holds src_rows, per-thread scan offsets, and src_count.
+    const size_t lws_x = GetRowReduceLws(params);
+    const size_t rows_local_mem = (params.inputs[1].Batch().v + lws_x + 1) * sizeof(uint32_t);
     if (rows_local_mem > params.engineInfo.maxLocalMemSize) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
@@ -153,13 +174,10 @@ CommonDispatchData ScatterElementsUpdateKernelRowReduce::SetDefault(const scatte
 
     const size_t rows = output.Batch().v;
     const size_t cols = output.Feature().v;
+    const size_t num_col_groups = GetNumColGroups(cols);
+    const size_t lws_x = GetRowReduceLws(params);
 
-    size_t lws_x = RowReduceMaxLws;
-    while (lws_x > RowReduceMinLws && (lws_x > cols || (params.engineInfo.maxWorkGroupSize > 0 && lws_x > params.engineInfo.maxWorkGroupSize))) {
-        lws_x /= 2;
-    }
-
-    dispatch_data.gws = {lws_x, rows, 1};
+    dispatch_data.gws = {lws_x * num_col_groups, rows, 1};
     dispatch_data.lws = {lws_x, 1, 1};
     return dispatch_data;
 }
@@ -169,6 +187,8 @@ JitConstants ScatterElementsUpdateKernelRowReduce::GetJitConstants(const scatter
 
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_SRC_ROWS", params.inputs[1].Batch().v));
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_COLS", params.outputs[0].Feature().v));
+    jit.AddConstant(MakeJitConstant("ROW_REDUCE_COLS_PER_WG", RowReduceColsPerWg));
+    jit.AddConstant(MakeJitConstant("ROW_REDUCE_LWS", GetRowReduceLws(params)));
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_AXIS_SIZE", params.inputs[0].Batch().v));
     jit.AddConstant(MakeJitConstant("REDUCE_MODE", static_cast<int>(params.mode)));
     jit.AddConstant(MakeJitConstant("USE_INIT_VAL", params.use_init_val ? 1 : 0));

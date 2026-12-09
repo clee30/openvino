@@ -64,6 +64,9 @@
         #define FP_INT_MAX  MAXFLOAT
         #define FP_INT_MIN  (-MAXFLOAT)
     #elif INPUT2_IS_FP == 1                           // fp16
+        #define FP_SCALE     65504.0f
+        #define FP_SCALE_MAX 2147483648.0f
+        #define FP_SCALE_MIN -FP_SCALE_MAX
         #define FP_INT_MAX  32767
         #define FP_INT_MIN  (-32767)
     #else                                             // int
@@ -431,6 +434,11 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
     #undef ATOMIC_REDUCE_OP
     #undef DEFINE_ATOMIC_REDUCE
     #undef CAS_OP
+    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE != 4
+        #undef FP_SCALE
+        #undef FP_SCALE_MAX
+        #undef FP_SCALE_MIN
+    #endif
     #undef FP_INT_MAX
     #undef FP_INT_MIN
     #undef FP_INT_ZERO
@@ -442,9 +450,6 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 #undef MIN_MODE
 #undef MAX_MODE
 #undef MEAN_MODE
-#undef FP_SCALE
-#undef FP_SCALE_MAX
-#undef FP_SCALE_MIN
 
 #undef GET_INDICES_INDEX
 #undef GET_UPDATES_INDEX

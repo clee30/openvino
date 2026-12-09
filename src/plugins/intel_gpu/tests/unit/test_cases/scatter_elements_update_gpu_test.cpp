@@ -950,13 +950,12 @@ std::vector<uint16_t> compute_host_row_reduce(const RowReduceCaseConfig& cfg,
     std::vector<uint16_t> expected(rows * cols);
 
     if (cfg.mode == ScatterElementsUpdateOp::Reduction::SUM || cfg.mode == ScatterElementsUpdateOp::Reduction::MEAN) {
-        // Host-side sum/mean in the same int32 fixed-point representation both kernels use, plus f16 rounding.
-        constexpr float fp_scale = 65504.0f;
-        std::vector<int64_t> acc(rows * cols, 0);
+        // Independent IEEE-754 float accumulation in ascending source-row order.
+        std::vector<float> acc(rows * cols, 0.0f);
         std::vector<int32_t> counts(rows, 0);
         if (cfg.use_init_val) {
             for (size_t i = 0; i < acc.size(); ++i) {
-                acc[i] = static_cast<int64_t>(static_cast<float>(data_vals[i]) * fp_scale);
+                acc[i] = static_cast<float>(data_vals[i]);
             }
         }
         for (size_t r = 0; r < src_rows; ++r) {
@@ -967,7 +966,7 @@ std::vector<uint16_t> compute_host_row_reduce(const RowReduceCaseConfig& cfg,
             const auto d = static_cast<size_t>(dest);
             counts[d] += 1;
             for (size_t c = 0; c < cols; ++c) {
-                acc[d * cols + c] += static_cast<int64_t>(static_cast<float>(upd_vals[r * cols + c]) * fp_scale);
+                acc[d * cols + c] += static_cast<float>(upd_vals[r * cols + c]);
             }
         }
         for (size_t dest = 0; dest < rows; ++dest) {
@@ -976,12 +975,12 @@ std::vector<uint16_t> compute_host_row_reduce(const RowReduceCaseConfig& cfg,
                 if (counts[dest] == 0) {
                     expected[i] = data_vals[i].to_bits();
                 } else {
-                    ov::float16 val(static_cast<float>(acc[i]) / fp_scale);
+                    float val = acc[i];
                     if (cfg.mode == ScatterElementsUpdateOp::Reduction::MEAN) {
                         const int32_t denom = counts[dest] + (cfg.use_init_val ? 1 : 0);
-                        val = ov::float16(static_cast<float>(val) / static_cast<float>(denom));
+                        val /= static_cast<float>(denom);
                     }
-                    expected[i] = val.to_bits();
+                    expected[i] = ov::float16(val).to_bits();
                 }
             }
         }
@@ -1264,6 +1263,8 @@ INSTANTIATE_TEST_SUITE_P(
     scatter_elements_update_row_reduce_shape_test,
     ::testing::ValuesIn(std::vector<RowReduceCaseConfig>{
         RowReduceCaseConfig{"cols_not_multiple_of_lws", 8, 1000, {0, 2, 2, 7, -1}, ScatterElementsUpdateOp::Reduction::SUM, true, true, false},
+        RowReduceCaseConfig{"wide_row_multi_wg_non_multiple_of_tile", 2, 10000, {0, 1, 0, -1}, ScatterElementsUpdateOp::Reduction::SUM, true, true, false},
+        RowReduceCaseConfig{"single_row_very_wide_multi_wg", 1, 1048576, {0}, ScatterElementsUpdateOp::Reduction::SUM, true, true, true},
         RowReduceCaseConfig{"more_destination_than_source_rows", 9000, 4, {0, -1, 8999}, ScatterElementsUpdateOp::Reduction::SUM, true, true, true},
         RowReduceCaseConfig{"source_rows_above_cap_falls_back",
                             9000,
@@ -1291,6 +1292,63 @@ INSTANTIATE_TEST_SUITE_P(
                             true},
     }),
     scatter_elements_update_row_reduce_shape_test::get_test_case_name);
+
+class scatter_elements_update_row_reduce_large_fp16_test : public testing::TestWithParam<RowReduceCaseConfig> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceCaseConfig>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_large_fp16_test, no_fixed_point_overflow) {
+    run_row_reduce_case(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_large_fp16_test,
+                         ::testing::ValuesIn(std::vector<RowReduceCaseConfig>{
+                             RowReduceCaseConfig{"sum_20000_plus_20000_no_init",
+                                                 1,
+                                                 8,
+                                                 {0, 0},
+                                                 ScatterElementsUpdateOp::Reduction::SUM,
+                                                 false,
+                                                 true,
+                                                 false,
+                                                 std::vector<ov::float16>(8, ov::float16(0.0f)),
+                                                 std::vector<ov::float16>(16, ov::float16(20000.0f))},
+                             RowReduceCaseConfig{"mean_20000_plus_20000_no_init",
+                                                 1,
+                                                 8,
+                                                 {0, 0},
+                                                 ScatterElementsUpdateOp::Reduction::MEAN,
+                                                 false,
+                                                 true,
+                                                 false,
+                                                 std::vector<ov::float16>(8, ov::float16(0.0f)),
+                                                 std::vector<ov::float16>(16, ov::float16(20000.0f))},
+                             RowReduceCaseConfig{"mean_40000_with_init_sum_exceeds_fp16_max",
+                                                 1,
+                                                 8,
+                                                 {0, 0},
+                                                 ScatterElementsUpdateOp::Reduction::MEAN,
+                                                 true,
+                                                 true,
+                                                 false,
+                                                 std::vector<ov::float16>(8, ov::float16(40000.0f)),
+                                                 std::vector<ov::float16>(16, ov::float16(40000.0f))},
+                             RowReduceCaseConfig{"sum_small_fractional_values",
+                                                 1,
+                                                 8,
+                                                 {0, 0, 0, 0},
+                                                 ScatterElementsUpdateOp::Reduction::SUM,
+                                                 false,
+                                                 true,
+                                                 false,
+                                                 std::vector<ov::float16>(8, ov::float16(0.0f)),
+                                                 std::vector<ov::float16>(32, ov::float16(1e-5f))},
+                         }),
+                         scatter_elements_update_row_reduce_large_fp16_test::get_test_case_name);
 
 enum class RowReduceFusedOpKind {
     Activation,
