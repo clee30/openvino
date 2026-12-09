@@ -34,6 +34,7 @@ constexpr int64_t seq_len = 8;
 constexpr int64_t head_size = 4;
 
 enum class ExtraInputs { none, scale, scale_sink };
+enum class ScaleKind { constant, f32_convert, parameter };
 
 struct SDPAGraph {
     ov::element::Type scores_et = ov::element::f16;
@@ -43,6 +44,10 @@ struct SDPAGraph {
     bool causal = false;
     bool with_mask = true;
     ExtraInputs extras = ExtraInputs::none;
+    ScaleKind scale_kind = ScaleKind::constant;
+    float scale_value = 0.5f;
+    // Dynamic rank -> the key and value shapes follow the query.
+    ov::PartialShape kv_shape = ov::PartialShape::dynamic();
     ov::PartialShape sink_shape{1, heads, 1, 1};
 };
 
@@ -57,10 +62,26 @@ std::string shape_to_name(const ov::PartialShape& shape) {
     return ss.str();
 }
 
+void add_scale_input(const SDPAGraph& spec, ov::OutputVector& sdpa_inputs, ov::ParameterVector& parameters) {
+    if (spec.scale_kind == ScaleKind::parameter) {
+        const auto scale = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, ov::PartialShape{});
+        parameters.emplace_back(scale);
+        sdpa_inputs.emplace_back(scale);
+    } else if (spec.scale_kind == ScaleKind::f32_convert) {
+        const auto scale = std::make_shared<ov::op::v0::Convert>(
+            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, std::vector<float>{spec.scale_value}), spec.scores_et);
+        sdpa_inputs.emplace_back(scale);
+    } else {
+        sdpa_inputs.emplace_back(
+            ov::op::v0::Constant::create(spec.scores_et, ov::Shape{}, std::vector<float>{spec.scale_value}));
+    }
+}
+
 std::shared_ptr<ov::Model> getModel(const SDPAGraph& spec) {
     const auto query = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
-    const auto key = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
-    const auto value = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
+    const auto kv_shape = spec.kv_shape.rank().is_dynamic() ? spec.qkv_shape : spec.kv_shape;
+    const auto key = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, kv_shape);
+    const auto value = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, kv_shape);
     ov::OutputVector sdpa_inputs{query, key, value};
     ov::ParameterVector parameters{query, key, value};
 
@@ -70,8 +91,7 @@ std::shared_ptr<ov::Model> getModel(const SDPAGraph& spec) {
         sdpa_inputs.emplace_back(mask);
     }
     if (spec.extras != ExtraInputs::none) {
-        const auto scale = ov::op::v0::Constant::create(spec.scores_et, ov::Shape{}, std::vector<float>{0.5f});
-        sdpa_inputs.emplace_back(scale);
+        add_scale_input(spec, sdpa_inputs, parameters);
     }
     if (spec.extras == ExtraInputs::scale_sink) {
         const auto sink = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.sink_shape);
@@ -86,8 +106,9 @@ std::shared_ptr<ov::Model> getModel(const SDPAGraph& spec) {
 
 std::shared_ptr<ov::Model> getModelRef(const SDPAGraph& spec) {
     const auto query = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
-    const auto key = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
-    const auto value = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.qkv_shape);
+    const auto kv_shape = spec.kv_shape.rank().is_dynamic() ? spec.qkv_shape : spec.kv_shape;
+    const auto key = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, kv_shape);
+    const auto value = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, kv_shape);
     ov::OutputVector sdpa_inputs{query, key, value};
     ov::ParameterVector parameters{query, key, value};
 
@@ -103,8 +124,7 @@ std::shared_ptr<ov::Model> getModelRef(const SDPAGraph& spec) {
         sdpa_inputs.emplace_back(std::make_shared<ov::op::v1::Select>(mask, zero, minus_inf));
     }
     if (spec.extras != ExtraInputs::none) {
-        const auto scale = ov::op::v0::Constant::create(spec.scores_et, ov::Shape{}, std::vector<float>{0.5f});
-        sdpa_inputs.emplace_back(scale);
+        add_scale_input(spec, sdpa_inputs, parameters);
     }
     if (spec.extras == ExtraInputs::scale_sink) {
         const auto sink = std::make_shared<ov::op::v0::Parameter>(spec.scores_et, spec.sink_shape);
@@ -119,7 +139,7 @@ std::shared_ptr<ov::Model> getModelRef(const SDPAGraph& spec) {
 
 }  // anonymous namespace
 
-using SDPABooleanMaskToAdditiveParams = std::tuple<ov::element::Type, ov::PartialShape, ov::PartialShape, ExtraInputs>;
+using SDPABooleanMaskToAdditiveParams = std::tuple<ov::element::Type, ov::PartialShape, ov::PartialShape, ExtraInputs, bool>;
 std::vector<SDPABooleanMaskToAdditiveParams> getTestParams();
 
 // bf16 with a sink is not applied (SkipsBF16Sink).
@@ -138,7 +158,10 @@ std::vector<SDPABooleanMaskToAdditiveParams> getTestParams() {
                     if (scores_et == ov::element::bf16 && extra == ExtraInputs::scale_sink) {
                         continue;
                     }
-                    params.emplace_back(scores_et, qkv_shape, mask_shape, extra);
+                    // A static mask length widens the dynamic query length, so the rows no longer match the query.
+                    const bool widens_rows = qkv_shape[qkv_shape.size() - 2].is_dynamic() &&
+                                             mask_shape[mask_shape.size() - 2].is_static();
+                    params.emplace_back(scores_et, qkv_shape, mask_shape, extra, !widens_rows);
                 }
             }
         }
@@ -153,26 +176,29 @@ public:
     }
 
     static std::string getTestCaseName(const testing::TestParamInfo<SDPABooleanMaskToAdditiveParams>& info) {
-        const auto& [scores_et, qkv_shape, mask_shape, extras] = info.param;
+        const auto& [scores_et, qkv_shape, mask_shape, extras, applied] = info.param;
         std::ostringstream ss;
         ss << scores_et << '_' << shape_to_name(qkv_shape) << '_' << shape_to_name(mask_shape) << '_'
            << (extras == ExtraInputs::none    ? "noextras"
                : extras == ExtraInputs::scale ? "scale"
-                                              : "scale_sink");
+                                              : "scale_sink")
+           << (applied ? "_applied" : "_widened_rows");
         return ss.str();
     }
 
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        const auto& [scores_et, qkv_shape, mask_shape, extras] = GetParam();
+        const auto& [scores_et, qkv_shape, mask_shape, extras, applied] = GetParam();
         SDPAGraph spec;
         spec.scores_et = scores_et;
         spec.qkv_shape = qkv_shape;
         spec.mask_shape = mask_shape;
         spec.extras = extras;
         model = getModel(spec);
-        model_ref = getModelRef(spec);
+        if (applied) {
+            model_ref = getModelRef(spec);
+        }
         manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
     }
 };
@@ -263,6 +289,52 @@ TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsSinkWithDynamicRankQuery) 
     spec.mask_shape = ov::PartialShape{seq_len, seq_len};
     spec.sink_shape = ov::PartialShape{1, heads, 1, 1};
     model = getModel(spec);
+}
+
+// The mask broadcasts the scores to more rows than the query has.
+TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsExpandingMask) {
+    SDPAGraph spec;
+    spec.qkv_shape = ov::PartialShape{1, 4, 1, 64};
+    spec.kv_shape = ov::PartialShape{1, 4, 16, 64};
+    spec.mask_shape = ov::PartialShape{1, 1, 8, 16};
+    model = getModel(spec);
+}
+
+// Only the scale is left as a reason not to apply.
+TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsZeroConstantScale) {
+    SDPAGraph spec;
+    spec.extras = ExtraInputs::scale;
+    spec.scale_value = 0.f;
+    model = getModel(spec);
+}
+
+TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsRuntimeScale) {
+    SDPAGraph spec;
+    spec.extras = ExtraInputs::scale;
+    spec.scale_kind = ScaleKind::parameter;
+    model = getModel(spec);
+}
+
+class SDPABooleanMaskToAdditiveAppliedTests : public TransformationTestsF {
+public:
+    SDPABooleanMaskToAdditiveAppliedTests() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
+    }
+};
+
+TEST_F(SDPABooleanMaskToAdditiveAppliedTests, AppliesScaleFoldedFromConvert) {
+    SDPAGraph spec;
+    spec.extras = ExtraInputs::scale;
+    spec.scale_kind = ScaleKind::f32_convert;
+    spec.scale_value = 0.125f;
+    model = getModel(spec);
+    model_ref = getModelRef(spec);
 }
 
 }  // namespace ov::test::intel_gpu

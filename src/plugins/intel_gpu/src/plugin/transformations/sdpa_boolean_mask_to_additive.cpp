@@ -4,6 +4,7 @@
 
 #include "sdpa_boolean_mask_to_additive.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <vector>
 
@@ -27,7 +28,32 @@ using ov::pass::operator|;
 
 SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
     const auto mask_m = any_input(type_matches(ov::element::boolean));
-    const auto scores_et_m = type_matches_any({ov::element::f16, ov::element::bf16});
+    // The GPU SDPA takes the output shape from the query, so a mask that broadcasts the scores to more rows is not taken.
+    const auto mask_keeps_query_rows = ov::pass::pattern::op::Predicate([](const ov::Output<ov::Node>& out) {
+        const auto& query_ps = out.get_node_shared_ptr()->get_input_partial_shape(0);
+        const auto& out_ps = out.get_partial_shape();
+        if (query_ps.rank().is_dynamic() || out_ps.rank() != query_ps.rank()) {
+            return false;
+        }
+        for (size_t i = 0; i + 1 < query_ps.size(); ++i) {
+            if (out_ps[i] != query_ps[i]) {
+                return false;
+            }
+        }
+        return true;
+    });
+    const auto scores_et_m = type_matches_any({ov::element::f16, ov::element::bf16}) && mask_keeps_query_rows;
+    // The kernels divide the mask by the scale, so only a constant non-zero scale is taken.
+    const auto scale_m = any_input([](const ov::Output<ov::Node>& out) {
+        const auto scale = ov::util::get_constant_from_source(out);
+        if (!scale) {
+            return false;
+        }
+        const auto values = scale->cast_vector<float>();
+        return std::none_of(values.begin(), values.end(), [](float v) {
+            return v == 0.F;
+        });
+    });
 
     // The kernels index the sink by head and read bf16 as raw bits, so only an f16 {1,H,1,1} sink is taken.
     const auto sink_m = any_input(has_static_shape());
@@ -48,8 +74,9 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
     };
 
     const auto sdpa_m = sdpa_m_for({any_input(), any_input(), any_input(), mask_m}, scores_et_m) |
-                        sdpa_m_for({any_input(), any_input(), any_input(), mask_m, any_input()}, scores_et_m) |
-                        sdpa_m_for({any_input(), any_input(), any_input(), mask_m, any_input(), sink_m}, type_matches(ov::element::f16) && per_head_sink);
+                        sdpa_m_for({any_input(), any_input(), any_input(), mask_m, scale_m}, scores_et_m) |
+                        sdpa_m_for({any_input(), any_input(), any_input(), mask_m, scale_m, sink_m},
+                                   type_matches(ov::element::f16) && mask_keeps_query_rows && per_head_sink);
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();

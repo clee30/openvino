@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <cstdlib>
 #include <random>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -776,6 +777,107 @@ TEST_F(SDPABooleanMaskUnsupportedSink, BF16Sink) {
     run();
 
     ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
+}
+
+// GPU_ENABLE_SDPA_MICRO is not a public property, so sdpa_micro is disabled through its environment knob.
+class ScopedSdpaMicroDisabled {
+public:
+    ScopedSdpaMicroDisabled() {
+        if (const char* value = std::getenv("OV_GPU_ENABLE_SDPA_MICRO")) {
+            was_set = true;
+            previous_value = value;
+        }
+        OPENVINO_ASSERT(set_value("0") == 0, "Failed to set OV_GPU_ENABLE_SDPA_MICRO");
+    }
+
+    ~ScopedSdpaMicroDisabled() {
+        EXPECT_EQ(was_set ? set_value(previous_value.c_str()) : unset_value(), 0) << "Failed to restore OV_GPU_ENABLE_SDPA_MICRO";
+    }
+
+    ScopedSdpaMicroDisabled(const ScopedSdpaMicroDisabled&) = delete;
+    ScopedSdpaMicroDisabled& operator=(const ScopedSdpaMicroDisabled&) = delete;
+
+private:
+    static int set_value(const char* value) {
+#ifdef _WIN32
+        return _putenv_s("OV_GPU_ENABLE_SDPA_MICRO", value);
+#else
+        return setenv("OV_GPU_ENABLE_SDPA_MICRO", value, 1);
+#endif
+    }
+
+    static int unset_value() {
+#ifdef _WIN32
+        return _putenv_s("OV_GPU_ENABLE_SDPA_MICRO", "");
+#else
+        return unsetenv("OV_GPU_ENABLE_SDPA_MICRO");
+#endif
+    }
+
+    bool was_set = false;
+    std::string previous_value;
+};
+
+// Boolean mask and sink on a decode step over two sdpa_opt key partitions: the sink must be counted once (output 1/2).
+class SDPABooleanMaskFusionSink : virtual public ov::test::SubgraphBaseStaticTest {
+protected:
+    const size_t heads = 4;
+    const size_t head_size = 64;
+    size_t seq_q = 1;
+    size_t seq_kv = 512;
+
+    void create_model() {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        const ov::Shape q_shape{1, heads, seq_q, head_size};
+        const ov::Shape kv_shape{1, heads, seq_kv, head_size};
+        const auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, q_shape);
+        const auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
+        const auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
+        const auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{1, 1, seq_q, seq_kv});
+        const ov::Shape sink_shape{1, heads, 1, 1};
+        const auto sink = ov::op::v0::Constant::create(ov::element::f16, sink_shape,
+                                                       std::vector<float>(ov::shape_size(sink_shape), 0.0f));
+        const auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{0.125f});
+        const auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
+            ov::OutputVector{query, key, value, mask, scale, sink}, false);
+
+        function = std::make_shared<ov::Model>(ov::OutputVector{sdpa},
+                                               ov::ParameterVector{query, key, value, mask},
+                                               "sdpa_boolean_mask_sink_model");
+        functionRefs = function->clone();
+        abs_threshold = 0.025f;
+        rel_threshold = abs_threshold;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& params = function->get_parameters();
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto et = params[i]->get_output_element_type(0);
+            const auto shape = params[i]->get_output_shape(0);
+            if (et == ov::element::boolean) {
+                auto tensor = ov::Tensor{et, shape};
+                // Keep only the last key.
+                std::fill_n(tensor.data<bool>(), ov::shape_size(shape), false);
+                tensor.data<bool>()[ov::shape_size(shape) - 1] = true;
+                inputs.insert({params[i], tensor});
+            } else {
+                auto tensor = ov::Tensor{et, shape};
+                // Q and K zero, V one: the softmax weights alone decide the output.
+                std::fill_n(tensor.data<ov::float16>(), ov::shape_size(shape), ov::float16(i == 2 ? 1.0f : 0.0f));
+                inputs.insert({params[i], tensor});
+            }
+        }
+    }
+};
+
+TEST_F(SDPABooleanMaskFusionSink, DecodeWithPerHeadSink) {
+    create_model();
+    const ScopedSdpaMicroDisabled sdpa_micro_disabled;
+    run();
+
+    ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 1);
+    ov::test::CheckNumberOfNodesWithTypes(compiledModel, {"Gemm", "SoftMax"}, 0);
 }
 
 }  // namespace
