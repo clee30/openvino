@@ -398,12 +398,9 @@ bool RMSKernelBfyxOpt::Validate(const Params& p) const {
                 return !d.pad.is_dynamic && d.pad.before == 0 && d.pad.after == 0;
             });
         };
-        const bool supported = !params.has_dynamic_tensors() &&
-                               block_is_served &&
-                               lws <= get_max_lws(params) &&
-                               dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) &&
-                               unpadded(input) &&
-                               unpadded(params.outputs[0]);
+        const auto dq_input_dt = get_last_post_op_dtype(params, input.GetDType());
+        const bool supported = !params.has_dynamic_tensors() && dq_input_dt == input.GetDType() && block_is_served && lws <= get_max_lws(params) &&
+                               dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) && unpadded(input) && unpadded(params.outputs[0]);
         if (!supported) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }

@@ -213,16 +213,13 @@ bool MVNKernelBfyxOpt::Validate(const Params& p) const {
     // The work group must own whole blocks (see get_dq_split).
     const bool has_block_layout = get_dq_split(data_set_size, group_size, get_max_lws(params)).items_num != 0;
 
-    const bool supported = has_block_layout &&
-                           (data_set_size / group_size) * data_sets_count == dq.output_tensors[1].LogicalSize() &&
-                           params.mvnNormalizeVariance &&
-                           !params.has_dynamic_tensors() &&
-                           dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) &&
+    const auto dq_input_dt = get_last_post_op_dtype(params, params.inputs[0].GetDType());
+    const bool supported = has_block_layout && dq_input_dt == params.inputs[0].GetDType() &&
+                           (data_set_size / group_size) * data_sets_count == dq.output_tensors[1].LogicalSize() && params.mvnNormalizeVariance &&
+                           !params.has_dynamic_tensors() && dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) &&
                            dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
-                           dq_attrs.quantization_dt == ov::element::i8 &&
-                           dq_attrs.scale_dt == ov::element::f16 &&
-                           group_size != std::numeric_limits<uint64_t>::max() &&
-                           group_size >= 32;
+                           dq_attrs.quantization_dt == ov::element::i8 && dq_attrs.scale_dt == ov::element::f16 &&
+                           group_size != std::numeric_limits<uint64_t>::max() && group_size >= 32;
 
     if (!supported) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);

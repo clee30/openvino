@@ -10,9 +10,11 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -348,5 +350,137 @@ INSTANTIATE_TEST_SUITE_P(smoke_MVNDynamicQuantizeFusionMxfp8,
                          MVNDynamicQuantizeFusionMxfp8,
                          ::testing::ValuesIn(mxfp8_cases),
                          MVNDynamicQuantizeFusionMxfp8::getTestCaseName);
+
+// Regression: an f32 MVN followed by an f16-output post-op must stay unfused from DynamicQuantize
+// so quantization runs in half arithmetic (payload 32, block sum 4191) rather than float (33 / 4318).
+TEST(smoke_MVNDynamicQuantizeFusion, MixedPrecisionF32MvnF16PostOpStaysUnfused) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t rows = 2;
+    constexpr size_t row = 128;
+    const ov::Shape shape{rows, row};
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape(shape));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto mvn = std::make_shared<ov::op::v6::MVN>(input, axes, true, 1e-6, ov::op::MVNEpsMode::INSIDE_SQRT);
+    auto to_f16 = std::make_shared<ov::op::v0::Convert>(mvn, ov::element::f16);
+
+    // Input is alternating +1 / -1 (mean 0, std 1), so multiplying by alternating signs yields
+    // exact [1.009765625, 0.258544921875, 0.258544921875, ...] in f16.
+    std::vector<float> scale_vals(row);
+    for (size_t i = 0; i < row; ++i) {
+        scale_vals[i] = (i % 2 == 0) ? 0.258544921875f : -0.258544921875f;
+    }
+    scale_vals[0] = 1.009765625f;
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(to_f16, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, row}, scale_vals));
+
+    ov::op::internal::DynamicQuantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.group_sizes = {1, row};
+    attrs.scales_zp_output_order = {0, 1};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    attrs.precomputed_reduction = true;
+    attrs.precomputed_reduction_dt = ov::element::i32;
+
+    auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(scaled, attrs);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dq->output(0), dq->output(1), dq->output(2)}, ov::ParameterVector{input});
+
+    auto compiled = core.compile_model(model, device, {ov::hint::inference_precision(ov::element::dynamic)});
+
+    size_t dq_count = 0;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find("layerType");
+        if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+            dq_count++;
+        }
+    }
+    EXPECT_EQ(dq_count, 1u);
+
+    ov::Tensor input_tensor(ov::element::f32, shape);
+    auto* input_data = input_tensor.data<float>();
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t i = 0; i < row; ++i) {
+            input_data[r * row + i] = (i % 2 == 0) ? 1.0f : -1.0f;
+        }
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(input_tensor);
+    req.infer();
+
+    const auto* payload = req.get_output_tensor(0).data<const int8_t>();
+    const auto* reduction = req.get_output_tensor(2).data<const int32_t>();
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_EQ(payload[r * row], 127) << "expected lane 0 payload 127 at row " << r;
+        for (size_t i = 1; i < row; ++i) {
+            EXPECT_EQ(payload[r * row + i], 32) << "expected half-rounded payload 32 at row " << r << " idx " << i;
+        }
+        EXPECT_EQ(reduction[r], 4191) << "expected half-arithmetic block sum 4191 at row " << r;
+    }
+}
+
+// Regression: when MVN absorbs int8 DynamicQuantize and its scales are unused, a subsequent
+// ReLU with a downstream consumer must not fuse after DynamicQuantize.
+TEST(smoke_MVNDynamicQuantizeFusion, PostDqActivationNotFused) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t rows = 2;
+    constexpr size_t row = 128;
+    const ov::Shape shape{rows, row};
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(shape));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto mvn = std::make_shared<ov::op::v6::MVN>(input, axes, true, 1e-6, ov::op::MVNEpsMode::INSIDE_SQRT);
+
+    ov::op::internal::DynamicQuantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.group_sizes = {1, row};
+    attrs.scales_zp_output_order = {0, 1};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+
+    auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(mvn, attrs);
+    auto relu = std::make_shared<ov::op::v0::Relu>(dq->output(0));
+    // Downstream consumer ensures ReLU is not an output node and would otherwise be eligible for fusion.
+    auto out = std::make_shared<ov::op::v1::Add>(relu, ov::op::v0::Constant::create(ov::element::i8, ov::Shape{1, 1}, {0}));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{input});
+
+    auto compiled = core.compile_model(model, device);
+
+    size_t dq_count = 0;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find("layerType");
+        if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+            dq_count++;
+        }
+    }
+    EXPECT_EQ(dq_count, 0u);
+
+    ov::Tensor input_tensor(ov::element::f16, shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t i = 0; i < row; ++i) {
+            input_data[r * row + i] = ov::float16((i % 2 == 0) ? 1.0f : -1.0f);
+        }
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(input_tensor);
+    req.infer();
+
+    const auto* result = req.get_output_tensor(0).data<const int8_t>();
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t i = 0; i < row; ++i) {
+            EXPECT_EQ(result[r * row + i], (i % 2 == 0) ? 127 : 0) << "mismatch at row " << r << " idx " << i;
+        }
+    }
+}
 
 }  // namespace

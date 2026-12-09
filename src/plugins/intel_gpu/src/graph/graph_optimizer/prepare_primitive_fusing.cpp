@@ -590,15 +590,19 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
     auto& lo = p.get_layout_optimizer();
 
     const auto supports_immad = p.get_engine().get_device_info().supports_immad;
+    auto has_fused_dynamic_quantize = [](const program_node& n) {
+        const auto& fused = n.get_fused_primitives();
+        return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+            return f_desc.is_type<dynamic_quantize>();
+        });
+    };
+
     auto itr = p.get_processing_order().begin();
     while (itr != p.get_processing_order().end()) {
         auto node_itr = itr++;
         const auto& node = (*node_itr);
 
-        auto& fused_primitives = node->get_fused_primitives();
-        if (std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const fused_primitive_desc& f_desc) {
-                return f_desc.is_type<dynamic_quantize>();
-            })) {
+        if (has_fused_dynamic_quantize(*node)) {
             GPU_DEBUG_TRACE_DETAIL << node->id() << " has fused dynamic_quantize. Skip fusing more primitives" << std::endl;
             continue;
         }
@@ -927,7 +931,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 
             auto& input = activation_node.get_dependency(0);
-            if (activation_node.get_dependencies().size() >= 3) {
+            if (has_fused_dynamic_quantize(input) || activation_node.get_dependencies().size() >= 3) {
                 return;
             }
 
@@ -1093,7 +1097,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = quantize_node.get_dependency(0);
-            if (input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            if (has_fused_dynamic_quantize(input_data) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1240,6 +1244,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             std::vector<bool> can_fuse_parents = { false, false };
 
             for (size_t i = 0; i < parents.size(); i++) {
+                if (has_fused_dynamic_quantize(*parents[i].first)) {
+                    continue;
+                }
                 can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
                                        conv_supports_fusings(parents[i].first->as<convolution>())) ||
                                       (parents[i].first->is_type<mvn>() &&
@@ -1579,7 +1586,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
             const bool base_is_rms = input_data.is_type<rms>();
-            if ((!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            if (has_fused_dynamic_quantize(input_data) || (!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 ||
+                input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1603,9 +1611,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 // The fused kernel normalizes one row per work group; the DQ row must be that row.
                 const auto mvn_prim = input_data.as<mvn>().get_primitive();
                 const auto out_layout = input_data.get_output_layout();
+                const auto in_layout = input_data.get_input_layout(0);
+                const auto mvn_declared_dt = mvn_prim->output_data_types[0].value_or(in_layout.data_type);
                 const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
-                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || row_size == 0 ||
-                    row_size != dynamic_quantize_node.get_primitive()->innermost_size || !unpadded(out_layout) || !unpadded(input_data.get_input_layout(0))) {
+                // Reject mixed-type MVN (e.g., f32 MVN with an f16 post-op or output type) because the fused
+                // kernel caches and quantizes in the MVN activation type rather than the DQ input type.
+                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || mvn_declared_dt != in_layout.data_type ||
+                    out_layout.data_type != in_layout.data_type || row_size == 0 || row_size != dynamic_quantize_node.get_primitive()->innermost_size ||
+                    !unpadded(out_layout) || !unpadded(in_layout)) {
                     return;
                 }
             }
@@ -1691,13 +1704,18 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     const size_t max_items_num = 64;
                     const auto rms_output = input_data.get_output_layout();
                     const auto rms_input = input_data.get_input_layout(0);
+                    const auto rms_prim = input_data.as<rms>().get_primitive();
+                    const auto rms_declared_dt = rms_prim->output_data_types[0].value_or(rms_input.data_type);
                     // lws = row/group_size * 16 must fit get_max_lws in rms_kernel_bfyx_opt.cpp.
                     const auto lws = (row_size / group_size) * subgroup_size;
                     const auto& device_info = p.get_engine().get_device_info();
                     const auto local_mem_per_wi = 2 * ov::element::Type(rms_input.data_type).size();
                     const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
                                                             device_info.max_local_mem_size / local_mem_per_wi);
-                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx || rms_input.format != format::bfyx || !unpadded(rms_output) ||
+                    // Keep mixed-precision RMS unfused: the fused kernel stages in the input type rather than
+                    // RMS's declared output type.
+                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx || rms_input.format != format::bfyx ||
+                        rms_declared_dt != rms_input.data_type || rms_output.data_type != rms_input.data_type || !unpadded(rms_output) ||
                         !unpadded(rms_input) || group_size % subgroup_size != 0 || group_size / subgroup_size > max_items_num || lws > max_lws) {
                         return;
                     }
