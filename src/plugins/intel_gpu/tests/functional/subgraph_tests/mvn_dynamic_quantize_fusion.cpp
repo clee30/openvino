@@ -627,4 +627,80 @@ TEST(smoke_MVNDynamicQuantizeFusion, ConvConsumesFusedMvnDqScales) {
     }
 }
 
+// Regression: when a Convolution prefers a blocked layout (e.g., b_fs_yx_fsv16 for {1, 32, 4, 1024})
+// and feeds a fused MVN+DynamicQuantize, MvnImplementationManager must restrict fused MVN to bfyx
+// so format propagation inserts a reorder instead of assigning a blocked layout with no eligible kernel.
+TEST(smoke_MVNDynamicQuantizeFusion, ConvFeedsFusedMvnDqBlockedFormatNotPropagated) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t channels = 32;
+    constexpr size_t height = 4;
+    constexpr size_t row = 1024;
+    constexpr size_t group_size = 128;
+    const ov::Shape in_shape{1, channels, height, row};
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(in_shape));
+    // 3x3 identity convolution (center tap = 1 per channel) triggers blocked format preference while
+    // leaving the tensor values unchanged.
+    std::vector<float> weights_data(channels * channels * 3 * 3, 0.0f);
+    for (size_t c = 0; c < channels; ++c) {
+        weights_data[(c * channels + c) * 9 + 4] = 1.0f;
+    }
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{channels, channels, 3, 3}, weights_data);
+    auto conv =
+        std::make_shared<ov::op::v1::Convolution>(input, weights, ov::Strides{1, 1}, ov::CoordinateDiff{1, 1}, ov::CoordinateDiff{1, 1}, ov::Strides{1, 1});
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
+    auto mvn = std::make_shared<ov::op::v6::MVN>(conv, axes, true, 1e-6, ov::op::MVNEpsMode::INSIDE_SQRT);
+
+    ov::op::internal::DynamicQuantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.group_sizes = {1, 1, 1, group_size};
+    attrs.scales_zp_output_order = {0, 1, 2, 3};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    attrs.precomputed_reduction = true;
+    attrs.precomputed_reduction_dt = ov::element::i32;
+
+    auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(mvn, attrs);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dq->output(0), dq->output(1), dq->output(2)}, ov::ParameterVector{input});
+
+    auto compiled = core.compile_model(model, device);
+
+    size_t dq_count = 0;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find("layerType");
+        if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+            dq_count++;
+        }
+    }
+    EXPECT_EQ(dq_count, 0u);
+
+    ov::Tensor input_tensor(ov::element::f16, in_shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    for (size_t i = 0; i < input_tensor.get_size(); ++i) {
+        input_data[i] = ov::float16((i % 2 == 0) ? 1.0f : -1.0f);
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(input_tensor);
+    req.infer();
+
+    const auto* payload = req.get_output_tensor(0).data<const int8_t>();
+    const auto* reduction = req.get_output_tensor(2).data<const int32_t>();
+    const size_t total_rows = channels * height;
+    const size_t groups = row / group_size;
+    for (size_t r = 0; r < total_rows; ++r) {
+        for (size_t g = 0; g < groups; ++g) {
+            for (size_t i = 0; i < group_size; ++i) {
+                const int8_t expected = (i % 2 == 0) ? 127 : -127;
+                EXPECT_EQ(payload[r * row + g * group_size + i], expected) << "row " << r << " group " << g << " idx " << i;
+            }
+            EXPECT_EQ(reduction[r * groups + g], 0) << "reduction mismatch at row " << r << " group " << g;
+        }
+    }
+}
+
 }  // namespace
