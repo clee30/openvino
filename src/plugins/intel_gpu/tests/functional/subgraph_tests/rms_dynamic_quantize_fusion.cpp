@@ -238,11 +238,14 @@ protected:
             const auto inverse_rms = 1.0 / std::sqrt(sum_squared / static_cast<double>(row) + 1e-6);
             for (size_t i = 0; i < row; ++i) {
                 values[i] = values[i] * inverse_rms * static_cast<double>(mul[i]);
-                if (post_op) {
-                    values[i] += static_cast<double>(bias[i]);
-                }
                 if (input_type == ov::element::bf16) {
                     values[i] = static_cast<double>(ov::bfloat16(static_cast<float>(values[i])));
+                }
+                if (post_op) {
+                    values[i] += static_cast<double>(bias[i]);
+                    if (input_type == ov::element::bf16) {
+                        values[i] = static_cast<double>(ov::bfloat16(static_cast<float>(values[i])));
+                    }
                 }
             }
 
@@ -397,17 +400,20 @@ TEST_P(RMSDynamicQuantizeFusionSymI8, Inference) {
 }
 
 // Rank 2 (F) and rank 3 (Y) are the only ranks whose row the fused kernel can address.
+// Positive cases keep required LWS <= 256 so they fuse on every supported GPU.
 // A row block of 32768 items exceeds every max work group size, so no fuse anywhere.
 const std::vector<RMSDynamicQuantizeFusionSymI8Params> sym_i8_cases = {
     {{1, 32, 1024}, 128, true, false, true, false, ov::element::f16, false},       // rank 3, gamma
     {{8, 1024}, 128, false, false, true, false, ov::element::f16, false},          // rank 2
     {{1, 32, 1024}, 64, false, false, true, false, ov::element::f16, false},       // group 64
-    {{1, 32, 1024}, 32, false, false, true, false, ov::element::f16, false},       // gs 32, two elements per work item
+    {{1, 32, 512}, 32, false, false, true, false, ov::element::f16, false},        // gs 32, two elements per work item (lws 256)
     {{1, 32, 1024}, 128, false, true, true, false, ov::element::f16, false},       // precomputed reduction
-    {{8, 3072}, 128, false, false, true, false, ov::element::f16, false},          // 24 sub groups, non power of two
+    {{8, 1536}, 128, false, false, true, false, ov::element::f16, false},          // 12 sub groups, non power of two (lws 192)
     {{1, 16, 1536}, 128, true, false, true, false, ov::element::f16, false},       // rank 3, gamma, 12 sub groups
+    {{8, 1024}, 1024, false, false, true, false, ov::element::f16, false},         // gs 1024: exact 64-item per-lane cache cap
     {{2, 7, 1024}, 128, false, false, false, true, ov::element::f16, false},       // dynamic shapes: no fuse
     {{1, 2, 65536}, 32, false, false, false, false, ov::element::f16, false},      // unfused: exceeds any max WG size
+    {{1, 2, 2048}, 2048, false, false, false, false, ov::element::f16, false},     // unfused: 128 cached values per item exceeds cap
     {{1, 2, 16, 1024}, 128, false, false, false, false, ov::element::f16, false},  // rank 4, graph only
     {{1, 32, 1024}, 128, true, false, true, false, ov::element::bf16, false},      // bf16: row is stored bf16
     {{8, 1024}, 128, false, false, true, false, ov::element::bf16, false},         // bf16 rank 2
@@ -416,6 +422,130 @@ const std::vector<RMSDynamicQuantizeFusionSymI8Params> sym_i8_cases = {
     {{8, 1024}, 128, true, false, true, false, ov::element::bf16, true},           // bf16 + fused bias post-op
     {{1, 32, 1024}, 128, true, true, true, false, ov::element::bf16, true},        // bf16 + fused bias + precomputed reduction
 };
+
+// Regression: BF16 RMS rounds the normalized value to BF16 before adding a fused bias.
+// When the bias nearly cancels the BF16-rounded value, passing an unrounded float into the
+// post-op chain changes the quantized payload, scales, and precomputed block reductions.
+TEST(smoke_RMSDynamicQuantizeFusionSymI8, BF16PrePostOpRoundingCancellation) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+    const auto capabilities = core.get_property(device, ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
+        GTEST_SKIP() << "Device does not support BF16";
+    }
+
+    constexpr size_t rows = 2;
+    constexpr size_t row = 128;
+    const ov::Shape shape{rows, row};
+
+    // Alternating 1.0 / 2.0 gives inv_rms = 1/sqrt(2.5 + 1e-6) ~= 0.6324554.
+    // With gamma = 128.0: unrounded normalized values are ~80.954 and ~161.909,
+    // which round in BF16 to exact 81.0 and 162.0 (rounding deltas -0.046 and -0.091).
+    std::vector<float> gamma(row, 128.0f);
+    std::vector<float> bias(row);
+    for (size_t i = 0; i < row; ++i) {
+        bias[i] = (i % 2 == 0) ? -81.0f : -162.0f;
+    }
+    // Leave an exact +0.5 residual on lane 0 after BF16 rounding (81.0 - 80.5 = 0.5).
+    bias[0] = -80.5f;
+
+    auto build_model = [&](bool expose_activation) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::PartialShape(shape));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto squared = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{}, {2.0f}));
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(squared, axes, true);
+        auto mean_with_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{}, {1e-6f}));
+        auto inv_rms = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{}, {1.0f}),
+                                                            std::make_shared<ov::op::v0::Sqrt>(mean_with_eps));
+        ov::Output<ov::Node> activation{std::make_shared<ov::op::v1::Multiply>(input, inv_rms)};
+        activation =
+            ov::Output<ov::Node>{std::make_shared<ov::op::v1::Multiply>(activation, ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{row}, gamma))};
+        activation = ov::Output<ov::Node>{std::make_shared<ov::op::v1::Add>(activation, ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{row}, bias))};
+
+        ov::op::internal::DynamicQuantize::Attributes attrs;
+        attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+        attrs.quantization_dt = ov::element::i8;
+        attrs.scale_dt = ov::element::f16;
+        attrs.group_sizes = {1, row};
+        attrs.scales_zp_output_order = {0, 1};
+        attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+        attrs.precomputed_reduction = true;
+        attrs.precomputed_reduction_dt = ov::element::i32;
+
+        auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(activation, attrs);
+        ov::OutputVector results{dq->output(0), dq->output(1), dq->output(2)};
+        // Adding a second user on the post-op output keeps RMS+Add unfused from DynamicQuantize.
+        if (expose_activation) {
+            results.push_back(activation);
+        }
+        return std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+    };
+
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::bf16)};
+    auto fused_compiled = core.compile_model(build_model(false), device, config);
+    auto unfused_compiled = core.compile_model(build_model(true), device, config);
+
+    auto count_dq = [](const ov::CompiledModel& cm) {
+        size_t count = 0;
+        for (const auto& node : cm.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            const auto it = rt_info.find("layerType");
+            if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+                count++;
+            }
+        }
+        return count;
+    };
+    auto rms_precision = [](const ov::CompiledModel& cm) {
+        std::string prec = "not found";
+        for (const auto& node : cm.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            const auto it = rt_info.find("layerType");
+            if (it != rt_info.end() && (it->second.as<std::string>() == "rms" || it->second.as<std::string>() == "RMS")) {
+                const auto p = rt_info.find("runtimePrecision");
+                prec = p != rt_info.end() ? p->second.as<std::string>() : "unset";
+            }
+        }
+        return prec;
+    };
+    EXPECT_EQ(count_dq(fused_compiled), 0u);
+    EXPECT_EQ(count_dq(unfused_compiled), 1u);
+    EXPECT_EQ(rms_precision(fused_compiled), "bf16");
+    EXPECT_EQ(rms_precision(unfused_compiled), "bf16");
+
+    ov::Tensor input_tensor(ov::element::bf16, shape);
+    auto* input_data = input_tensor.data<ov::bfloat16>();
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t i = 0; i < row; ++i) {
+            input_data[r * row + i] = ov::bfloat16((i % 2 == 0) ? 1.0f : 2.0f);
+        }
+    }
+
+    auto fused_req = fused_compiled.create_infer_request();
+    fused_req.set_input_tensor(input_tensor);
+    fused_req.infer();
+
+    auto unfused_req = unfused_compiled.create_infer_request();
+    unfused_req.set_input_tensor(input_tensor);
+    unfused_req.infer();
+
+    const auto* fused_payload = fused_req.get_output_tensor(0).data<const int8_t>();
+    const auto* unfused_payload = unfused_req.get_output_tensor(0).data<const int8_t>();
+    const auto* fused_scale = fused_req.get_output_tensor(1).data<const ov::float16>();
+    const auto* unfused_scale = unfused_req.get_output_tensor(1).data<const ov::float16>();
+    const auto* fused_red = fused_req.get_output_tensor(2).data<const int32_t>();
+    const auto* unfused_red = unfused_req.get_output_tensor(2).data<const int32_t>();
+
+    for (size_t i = 0; i < rows * row; ++i) {
+        EXPECT_EQ(fused_payload[i], unfused_payload[i]) << "payload mismatch at index " << i;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_NEAR(static_cast<float>(fused_scale[r]), static_cast<float>(unfused_scale[r]), 1e-4f) << "scale mismatch at row " << r;
+        EXPECT_EQ(fused_red[r], unfused_red[r]) << "precomputed reduction mismatch at row " << r;
+        // Sanity check that cancellation actually occurred (only lane 0 is +127, rest are 0).
+        EXPECT_EQ(fused_red[r], 127) << "expected exact cancellation residual at row " << r;
+    }
+}
 
 INSTANTIATE_TEST_SUITE_P(smoke_RMSDynamicQuantizeFusionSymI8,
                          RMSDynamicQuantizeFusionSymI8,

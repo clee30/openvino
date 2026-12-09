@@ -51,6 +51,8 @@ namespace {
 
 namespace kernel_selector {
 static constexpr size_t subgroup_size = 16;
+// Upper bound of the per-work-item register cache for fused symmetric int8 DQ.
+static constexpr size_t max_i8_dq_items_num = 64;
 
 // Local memory holds one accumulator per work item, so it bounds LWS next to the device limit.
 static size_t get_max_lws(const rms_params& params) {
@@ -72,8 +74,8 @@ static std::pair<size_t, size_t> get_item_num_and_lws(const rms_params params, s
     // Fused int8 DQ: one block per sub group, one work group covers the whole row.
     if (has_i8_dq_post_op(params)) {
         const size_t per_wi = get_i8_dq_group_size(params) / subgroup_size;
-        // Rows too big for one work group stay on the trivial dispatch; Validate rejects them.
-        if (per_wi != 0 && data_size % per_wi == 0 && data_size / per_wi <= max_lws) {
+        // Rows too big for one work group or oversized per-lane caches stay on the trivial dispatch; Validate rejects them.
+        if (per_wi != 0 && per_wi <= max_i8_dq_items_num && data_size % per_wi == 0 && data_size / per_wi <= max_lws) {
             return {per_wi, data_size / per_wi};
         }
         return {itemsNum, lws};
@@ -247,7 +249,9 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
         auto conf = FusedOpsConfiguration("", idx_order, "normalized", fused_output_type, 1);
         jit.Merge(MakeFusedOpsJitConstants(params, { conf }));
         if (has_dynamic_quantize) {
-            const auto dq_input_dt = get_last_post_op_dtype(params, params.inputs[0].GetDType());
+            const auto rms_staging_dt = params.inputs[0].GetDType();
+            const auto dq_input_dt = get_last_post_op_dtype(params, rms_staging_dt);
+            jit.Merge(MakeTypeJitConstants(rms_staging_dt, "DQ_FUSED_IN"));
             jit.Merge(MakeTypeJitConstants(dq_input_dt, "DQ_FUSED_OUT"));
             jit.AddConstant(MakeJitConstant("HAS_DYNAMIC_QUANTIZE", "1"));
             jit.AddConstant(MakeJitConstant("OUTPUT1", get_dq_it(params)->output_tensors[1]));
@@ -388,7 +392,7 @@ bool RMSKernelBfyxOpt::Validate(const Params& p) const {
         } else if (params.ov_input_rank == 3) {
             row_size = input.Y().v;
         }
-        const bool block_is_served = group_size >= 32 && group_size % subgroup_size == 0 &&
+        const bool block_is_served = group_size >= 32 && group_size % subgroup_size == 0 && group_size / subgroup_size <= max_i8_dq_items_num &&
                                      group_size <= row_size && row_size % group_size == 0;
         const size_t lws = block_is_served ? (row_size / group_size) * subgroup_size : 0;
         const auto& dq = *get_dq_it(params);

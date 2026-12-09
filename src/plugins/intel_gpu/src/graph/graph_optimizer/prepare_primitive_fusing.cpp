@@ -1687,17 +1687,18 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 }
                 if (base_is_rms) {
                     // Mirrors RMSKernelBfyxOpt::Validate so the fused node always gets an impl.
+                    const size_t subgroup_size = 16;
+                    const size_t max_items_num = 64;
                     const auto rms_output = input_data.get_output_layout();
                     const auto rms_input = input_data.get_input_layout(0);
                     // lws = row/group_size * 16 must fit get_max_lws in rms_kernel_bfyx_opt.cpp.
-                    const auto lws = (row_size / group_size) * 16;
+                    const auto lws = (row_size / group_size) * subgroup_size;
                     const auto& device_info = p.get_engine().get_device_info();
                     const auto local_mem_per_wi = 2 * ov::element::Type(rms_input.data_type).size();
                     const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
                                                             device_info.max_local_mem_size / local_mem_per_wi);
-                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx ||
-                        rms_input.format != format::bfyx || !unpadded(rms_output) || !unpadded(rms_input) ||
-                        group_size % 16 != 0 || lws > max_lws) {
+                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx || rms_input.format != format::bfyx || !unpadded(rms_output) ||
+                        !unpadded(rms_input) || group_size % subgroup_size != 0 || group_size / subgroup_size > max_items_num || lws > max_lws) {
                         return;
                     }
                 }

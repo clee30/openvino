@@ -240,6 +240,9 @@ KERNEL(rms_gpu_bfyx_opt)(
             NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
 #endif
             #if HAS_FUSED_OPS
+                #if HAS_DYNAMIC_QUANTIZE
+                    normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
+                #endif
                 FUSED_OPS;
                 #if HAS_DYNAMIC_QUANTIZE
                     normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
@@ -272,6 +275,9 @@ KERNEL(rms_gpu_bfyx_opt)(
                 NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i + j]);
 #endif
                 #if HAS_FUSED_OPS
+                    #if HAS_DYNAMIC_QUANTIZE
+                        normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
+                    #endif
                     LAST_DIM = subgroup_offset + get_sub_group_local_id() + (i + j) * get_sub_group_size();
                     FUSED_OPS;
                     #if HAS_DYNAMIC_QUANTIZE
@@ -339,6 +345,9 @@ KERNEL(rms_gpu_bfyx_opt)(
         NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
 #endif
         #if HAS_FUSED_OPS
+        #if HAS_DYNAMIC_QUANTIZE
+            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
+        #endif
         #if !RMS_FEATURE_AXIS
             LAST_DIM = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
         #endif
@@ -403,6 +412,7 @@ KERNEL(rms_gpu_bfyx_opt)(
             NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
         #endif
         #if HAS_FUSED_OPS
+            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
             LAST_DIM = dq_idx;
             FUSED_OPS;
             normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
