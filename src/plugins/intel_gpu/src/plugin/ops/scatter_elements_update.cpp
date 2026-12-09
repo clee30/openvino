@@ -5,7 +5,7 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/scatter_elements_update.hpp"
-#include "plugin/ops/scatter_elements_update.hpp"
+#include "scatter_elements_update_utils.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/scatter_elements_update.hpp"

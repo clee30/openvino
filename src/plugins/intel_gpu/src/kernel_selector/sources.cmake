@@ -913,6 +913,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/mmad.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/resample_utils.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/reshape_dims.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/scatter_elements_update_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/sub_group.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/unit_type.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/istft_ref.cl

@@ -24,6 +24,8 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
     /// @param idupd Input updates primitive id.
     /// @param axis Gathering axis.
     /// @param mode Reduction mode.
+    /// @param use_init_val Whether to include initial @p data values in reduction.
+    /// @param indices_uniform_along_non_scatter_axis True when indices are constant along every non-scatter axis.
     scatter_elements_update(const primitive_id& id,
                             const input_info& data,
                             const input_info& idx,

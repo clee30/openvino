@@ -3,30 +3,22 @@
 //
 
 #include "include/batch_headers/fetch_data.cl"
+#include "include/scatter_elements_update_common.cl"
 
 // Destination-driven scatter reduction (SUM, MEAN, MIN, MAX): one work-group per destination row
 // collects the contributing source rows in local memory, so no atomics are needed on the output.
 // Preconditions are checked by ScatterElementsUpdateKernelRowReduce::Fits.
 
-#define SUM_MODE 1
-#define MIN_MODE 3
-#define MAX_MODE 4
-#define MEAN_MODE 5
-
 #if REDUCE_MODE == SUM_MODE || REDUCE_MODE == MEAN_MODE
 // Same int32 fixed-point representation as the reference kernel; integer accumulation is order independent.
-#define ROW_REDUCE_FP_SCALE 65504.0f
-#define ROW_REDUCE_FP_SCALE_MAX 2147483648.0f
-#define ROW_REDUCE_FP_SCALE_MIN (-ROW_REDUCE_FP_SCALE_MAX)
-
-inline int FUNC(row_reduce_to_int)(OUTPUT_TYPE v) {
-    float scaled = convert_float((half)v) * ROW_REDUCE_FP_SCALE;
-    scaled = clamp(scaled, ROW_REDUCE_FP_SCALE_MIN, ROW_REDUCE_FP_SCALE_MAX);
+inline int FUNC(row_reduce_to_int)(INPUT0_TYPE v) {
+    float scaled = convert_float((half)v) * FP_SCALE;
+    scaled = clamp(scaled, FP_SCALE_MIN, FP_SCALE_MAX);
     return convert_int_sat_rte(scaled);
 }
 
 inline float FUNC(row_reduce_from_int)(int acc) {
-    return convert_float(acc) / ROW_REDUCE_FP_SCALE;
+    return convert_float(acc) / FP_SCALE;
 }
 #endif
 
@@ -34,7 +26,11 @@ KERNEL(scatter_elements_update_row_reduce)(OPTIONAL_SHAPE_INFO_ARG
                    const __global INPUT0_TYPE* data,
                    const __global INPUT1_TYPE* indices,
                    const __global INPUT2_TYPE* updates,
-                   __global OUTPUT_TYPE* output)
+                   __global OUTPUT_TYPE* output
+#if HAS_FUSED_OPS_DECLS
+                   , FUSED_OPS_DECLS
+#endif
+)
 {
     const uint dest = get_global_id(1);
     const uint lid = get_local_id(0);
@@ -68,9 +64,9 @@ KERNEL(scatter_elements_update_row_reduce)(OPTIONAL_SHAPE_INFO_ARG
         const uint in_idx = INPUT0_GET_INDEX(dest, c, 0, 0);
 #if REDUCE_MODE == SUM_MODE || REDUCE_MODE == MEAN_MODE
         // Rows without contributors are copied as is, without the fixed-point round trip.
-        OUTPUT_TYPE val;
+        INPUT0_TYPE val;
         if (n_src == 0) {
-            val = TO_OUTPUT_TYPE(data[in_idx]);
+            val = data[in_idx];
         } else {
             // Unsigned accumulation wraps like the reference kernel's atomics, avoiding signed overflow.
             uint acc = USE_INIT_VAL ? as_uint(FUNC_CALL(row_reduce_to_int)(data[in_idx])) : 0u;
@@ -78,23 +74,23 @@ KERNEL(scatter_elements_update_row_reduce)(OPTIONAL_SHAPE_INFO_ARG
                 const uint r = (uint)src_rows[k];
                 acc += as_uint(FUNC_CALL(row_reduce_to_int)(updates[INPUT2_GET_INDEX(r, c, 0, 0)]));
             }
-            val = TO_OUTPUT_TYPE(FUNC_CALL(row_reduce_from_int)(as_int(acc)));
+            val = TO_INPUT0_TYPE(FUNC_CALL(row_reduce_from_int)(as_int(acc)));
 #if REDUCE_MODE == MEAN_MODE
             val /= (n_src + USE_INIT_VAL);
 #endif
         }
 #elif REDUCE_MODE == MIN_MODE || REDUCE_MODE == MAX_MODE
-        OUTPUT_TYPE val;
+        INPUT0_TYPE val;
         int start_k = 0;
         if (USE_INIT_VAL || n_src == 0) {
-            val = TO_OUTPUT_TYPE(data[in_idx]);
+            val = data[in_idx];
         } else {
-            val = TO_OUTPUT_TYPE(updates[INPUT2_GET_INDEX((uint)src_rows[0], c, 0, 0)]);
+            val = updates[INPUT2_GET_INDEX((uint)src_rows[0], c, 0, 0)];
             start_k = 1;
         }
         for (int k = start_k; k < n_src; ++k) {
             const uint r = (uint)src_rows[k];
-            const OUTPUT_TYPE upd = TO_OUTPUT_TYPE(updates[INPUT2_GET_INDEX(r, c, 0, 0)]);
+            const INPUT0_TYPE upd = updates[INPUT2_GET_INDEX(r, c, 0, 0)];
 #if REDUCE_MODE == MIN_MODE
             val = MIN(val, upd);
 #else
@@ -104,16 +100,20 @@ KERNEL(scatter_elements_update_row_reduce)(OPTIONAL_SHAPE_INFO_ARG
 #else
 #error "Unsupported REDUCE_MODE in scatter_elements_update_row_reduce"
 #endif
+#if HAS_FUSED_OPS
+        FUSED_OPS;
+        output[out_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#else
         output[out_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+#endif
     }
 }
 
-#ifdef ROW_REDUCE_FP_SCALE
-#undef ROW_REDUCE_FP_SCALE
-#undef ROW_REDUCE_FP_SCALE_MAX
-#undef ROW_REDUCE_FP_SCALE_MIN
-#endif
 #undef SUM_MODE
+#undef PROD_MODE
 #undef MIN_MODE
 #undef MAX_MODE
 #undef MEAN_MODE
+#undef FP_SCALE
+#undef FP_SCALE_MAX
+#undef FP_SCALE_MIN

@@ -5,30 +5,40 @@
 #include "scatter_elements_update_kernel_row_reduce.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernel_selector_utils.h"
 
 namespace kernel_selector {
-// The row-reduce kernel reads a 4D bfyx tensor as a [rows, cols] matrix: batch is the scatter axis.
-static constexpr size_t RowReduceRank = 4;
-static constexpr size_t RowReduceMaxSrcRows = 8192;
-static constexpr size_t RowReduceMaxScanToWorkRatio = 2;
+namespace {
+// The row-reduce kernel reads a 4D bfyx tensor as a [rows, cols] matrix with batch as the scatter axis.
+constexpr size_t RowReduceRank = 4;
+constexpr size_t RowReduceMaxSrcRows = 8192;
+constexpr size_t RowReduceMaxScanToWorkRatio = 2;
+constexpr size_t RowReduceMaxLws = 256;
+constexpr size_t RowReduceMinLws = 8;
+}  // namespace
 
 bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_params& params) {
-    // Only the case with identical indices along every non-scatter dimension is handled here.
     if (!params.indices_uniform_along_non_scatter_axis) {
         return false;
     }
-    if (params.mode != ScatterUpdateReduction::SUM && params.mode != ScatterUpdateReduction::MEAN &&
-        params.mode != ScatterUpdateReduction::MIN && params.mode != ScatterUpdateReduction::MAX) {
+    if (params.mode != ScatterUpdateReduction::SUM && params.mode != ScatterUpdateReduction::MEAN && params.mode != ScatterUpdateReduction::MIN &&
+        params.mode != ScatterUpdateReduction::MAX) {
         return false;
     }
-    if (!params.fused_ops.empty() || params.is_shape_agnostic) {
+    if (params.is_shape_agnostic || params.has_dynamic_tensors()) {
         return false;
     }
-    if (params.has_dynamic_tensors()) {
+    if (std::any_of(params.fused_ops.begin(), params.fused_ops.end(), [](const auto& fused_op) {
+            return std::any_of(fused_op.tensors.begin(), fused_op.tensors.end(), [](const auto& tensor) {
+                return tensor.is_dynamic();
+            });
+        })) {
         return false;
     }
     if (params.inputs.size() != 3 || params.outputs.size() != 1) {
@@ -40,9 +50,8 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     const auto& updates = params.inputs[2];
     const auto& output = params.outputs[0];
 
-    // Plain, non-blocked 4D layouts only.
-    if (data.GetLayout() != DataLayout::bfyx || indices.GetLayout() != DataLayout::bfyx ||
-        updates.GetLayout() != DataLayout::bfyx || output.GetLayout() != DataLayout::bfyx) {
+    if (data.GetLayout() != DataLayout::bfyx || indices.GetLayout() != DataLayout::bfyx || updates.GetLayout() != DataLayout::bfyx ||
+        output.GetLayout() != DataLayout::bfyx) {
         return false;
     }
     if (data.GetDims().size() != RowReduceRank) {
@@ -53,10 +62,7 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     if (params.axis != ScatterUpdateAxis::BATCH) {
         return false;
     }
-    if (output.Y().v != 1 || output.X().v != 1) {
-        return false;
-    }
-    if (indices.Y().v != 1 || indices.X().v != 1) {
+    if (output.Y().v != 1 || output.X().v != 1 || indices.Y().v != 1 || indices.X().v != 1) {
         return false;
     }
 
@@ -66,11 +72,7 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     if (rows == 0 || cols == 0 || src_rows == 0) {
         return false;
     }
-    // Every destination row is written, so the scattered axis of `data` must match the output.
-    if (data.Batch().v != rows) {
-        return false;
-    }
-    if (indices.Batch().v != updates.Batch().v) {
+    if (data.Batch().v != rows || indices.Batch().v != updates.Batch().v) {
         return false;
     }
     if (output.Feature().v != updates.Feature().v || output.Feature().v != data.Feature().v) {
@@ -78,34 +80,35 @@ bool ScatterElementsUpdateKernelRowReduce::Fits(const scatter_elements_update_pa
     }
     // Every work-group scans the whole source-row list, so the scan cost rows * src_rows has to stay
     // proportional to the element work cols * (rows + src_rows) of the layer.
-    if (src_rows > RowReduceMaxSrcRows) {
+    if (src_rows > RowReduceMaxSrcRows || rows > std::numeric_limits<size_t>::max() / RowReduceMaxSrcRows) {
         return false;
     }
-    if (rows * src_rows > RowReduceMaxScanToWorkRatio * cols * (rows + src_rows)) {
+    const size_t scan_cost = rows * src_rows;
+    const size_t work_per_col = RowReduceMaxScanToWorkRatio * (rows + src_rows);
+    if (cols <= std::numeric_limits<size_t>::max() / work_per_col && scan_cost > cols * work_per_col) {
         return false;
     }
 
-    // fp16 only: SUM/MEAN reuse the reference kernel's int32 fixed-point accumulation, so they are
-    // bit-exact vs the reference. MIN/MAX compare fp16 values exactly, so their result can differ
-    // from the reference's fixed-point one for tiny, very large or infinite values.
-    if (data.GetDType() != Datatype::F16 || updates.GetDType() != Datatype::F16 || output.GetDType() != Datatype::F16) {
+    if (data.GetDType() != Datatype::F16 || updates.GetDType() != Datatype::F16) {
         return false;
     }
-    const auto idx_type = indices.GetDType();
-    const bool wide_idx = idx_type == Datatype::INT32 || idx_type == Datatype::UINT32;
-    const bool narrow_idx = idx_type == Datatype::INT8 || idx_type == Datatype::UINT8;
+    if (params.fused_ops.empty() && output.GetDType() != Datatype::F16) {
+        return false;
+    }
 
-    return wide_idx || narrow_idx;
+    return indices.GetDType() == Datatype::INT32;
 }
 
 ParamsKey ScatterElementsUpdateKernelRowReduce::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
     k.EnableInputDataType(Datatype::INT32);
-    k.EnableInputDataType(Datatype::UINT32);
-    k.EnableInputDataType(Datatype::INT8);
-    k.EnableInputDataType(Datatype::UINT8);
-    k.EnableOutputDataType(Datatype::F16);
+
+    constexpr std::array<Datatype, 5> supported_output_types{Datatype::F16, Datatype::F32, Datatype::INT32, Datatype::INT8, Datatype::UINT8};
+    for (const auto dtype : supported_output_types) {
+        k.EnableOutputDataType(dtype);
+    }
+
     k.EnableInputLayout(DataLayout::bfyx);
     k.EnableOutputLayout(DataLayout::bfyx);
     k.EnableTensorOffset();
@@ -124,8 +127,14 @@ bool ScatterElementsUpdateKernelRowReduce::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    const scatter_elements_update_params& params = static_cast<const scatter_elements_update_params&>(p);
+    const auto& params = static_cast<const scatter_elements_update_params&>(p);
     if (!Fits(params)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (std::any_of(params.fused_ops.begin(), params.fused_ops.end(), [this](const auto& fused_op) {
+            return !IsFusedPrimitiveSupported(fused_op);
+        })) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -139,35 +148,36 @@ bool ScatterElementsUpdateKernelRowReduce::Validate(const Params& p) const {
 }
 
 CommonDispatchData ScatterElementsUpdateKernelRowReduce::SetDefault(const scatter_elements_update_params& params) const {
-    CommonDispatchData dispatchData;
+    CommonDispatchData dispatch_data;
     const auto& output = params.outputs[0];
 
-    // One work-group per destination row walks the contiguous row and shares the source-row list
-    // in local memory.
     const size_t rows = output.Batch().v;
     const size_t cols = output.Feature().v;
 
-    size_t lws_x = 256;
-    while (lws_x > 8 && lws_x > cols) {
+    size_t lws_x = RowReduceMaxLws;
+    while (lws_x > RowReduceMinLws && (lws_x > cols || (params.engineInfo.maxWorkGroupSize > 0 && lws_x > params.engineInfo.maxWorkGroupSize))) {
         lws_x /= 2;
     }
 
-    dispatchData.gws = {lws_x, rows, 1};
-    dispatchData.lws = {lws_x, 1, 1};
-    return dispatchData;
+    dispatch_data.gws = {lws_x, rows, 1};
+    dispatch_data.lws = {lws_x, 1, 1};
+    return dispatch_data;
 }
 
 JitConstants ScatterElementsUpdateKernelRowReduce::GetJitConstants(const scatter_elements_update_params& params) const {
     JitConstants jit = MakeBaseParamsJitConstants(params);
 
-    // Number of source rows (== number of scattered indices).
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_SRC_ROWS", params.inputs[1].Batch().v));
-    // Contiguous row length.
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_COLS", params.outputs[0].Feature().v));
-    // Size of the scattered axis, used for negative index normalization.
     jit.AddConstant(MakeJitConstant("ROW_REDUCE_AXIS_SIZE", params.inputs[0].Batch().v));
     jit.AddConstant(MakeJitConstant("REDUCE_MODE", static_cast<int>(params.mode)));
     jit.AddConstant(MakeJitConstant("USE_INIT_VAL", params.use_init_val ? 1 : 0));
+
+    if (!params.fused_ops.empty()) {
+        FusedOpsConfiguration conf = {"", {"dest", "c", "0", "0"}, "val", params.inputs[0].GetDType()};
+        jit.Merge(MakeFusedOpsJitConstants(params, {conf}));
+    }
+
     return jit;
 }
 
@@ -177,17 +187,16 @@ KernelsData ScatterElementsUpdateKernelRowReduce::GetKernelsData(const Params& p
     }
 
     KernelData kd = KernelData::Default<scatter_elements_update_params>(params, 1);
-    scatter_elements_update_params& newParams = *static_cast<scatter_elements_update_params*>(kd.params.get());
+    const auto& new_params = *static_cast<const scatter_elements_update_params*>(kd.params.get());
 
-    auto dispatchData = SetDefault(newParams);
-    auto cldnn_jit = GetJitConstants(newParams);
-    auto entry_point = GetEntryPoint(kernelName, newParams.layerID, params, 0);
-    auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
+    const auto dispatch_data = SetDefault(new_params);
+    const auto cldnn_jit = GetJitConstants(new_params);
+    const auto entry_point = GetEntryPoint(kernelName, new_params.layerID, params, 0);
+    const auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
 
     clKernelData& kernel = kd.kernels[0];
-    // inputs: data, indices, updates; no fused primitives are supported by this kernel.
     FillCLKernelData(kernel,
-                     dispatchData,
+                     dispatch_data,
                      params.engineInfo,
                      kernelName,
                      jit,
@@ -196,10 +205,12 @@ KernelsData ScatterElementsUpdateKernelRowReduce::GetKernelsData(const Params& p
                      false,
                      false,
                      3,
-                     0,
+                     GetFusedPrimitiveInputsCount(params),
                      1,
                      false);
 
-    return {kd};
+    KernelsData kernels_data;
+    kernels_data.push_back(std::move(kd));
+    return kernels_data;
 }
 }  // namespace kernel_selector

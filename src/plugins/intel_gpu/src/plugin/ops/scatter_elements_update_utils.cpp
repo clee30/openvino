@@ -2,24 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#pragma once
+#include "scatter_elements_update_utils.hpp"
 
 #include <cstddef>
-#include <cstdint>
 
-#include "openvino/core/node.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/util/broadcast_base.hpp"
 
 namespace ov::intel_gpu {
+namespace {
+bool are_non_scatter_dims_unit(const ov::PartialShape& shape, int64_t rank, int64_t axis) {
+    for (int64_t d = 0; d < rank; ++d) {
+        if (d != axis && shape[d] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
 
-// True when the indices come from a Broadcast or Tile (optionally followed by Convert) of a source
-// with extent 1 on every dimension other than the scatter axis (one index value repeated along a
-// whole row): the shape the row-reduce kernel needs.
-inline bool has_uniform_indices_along_non_scatter_axes(const ov::Output<ov::Node>& indices, int64_t axis) {
+bool has_uniform_indices_along_non_scatter_axes(const ov::Output<ov::Node>& indices, int64_t axis) {
     auto node = indices.get_node_shared_ptr();
     while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(node)) {
+        if (convert->get_input_size() < 1) {
+            return false;
+        }
         node = convert->get_input_node_shared_ptr(0);
     }
     if (!node || node->get_input_size() < 1 || node->get_output_size() < 1) {
@@ -40,12 +49,7 @@ inline bool has_uniform_indices_along_non_scatter_axes(const ov::Output<ov::Node
     if (const auto broadcast = ov::as_type_ptr<ov::op::util::BroadcastBase>(node)) {
         // Except for PDPD, broadcast mappings preserve dimension order, so equal ranks imply an identity mapping.
         if (src_shape.rank() == dst_shape.rank() && broadcast->get_broadcast_spec().m_type != ov::op::BroadcastType::PDPD) {
-            for (int64_t d = 0; d < dst_rank; ++d) {
-                if (d != axis && src_shape[d] != 1) {
-                    return false;
-                }
-            }
-            return true;
+            return are_non_scatter_dims_unit(src_shape, dst_rank, axis);
         }
 
         const auto [axes_known, broadcast_axes] = broadcast->get_broadcast_axes();
@@ -62,7 +66,7 @@ inline bool has_uniform_indices_along_non_scatter_axes(const ov::Output<ov::Node
                 if (src_idx >= src_shape.size()) {
                     return false;
                 }
-                const auto src_dim = src_shape[src_idx++];
+                const auto& src_dim = src_shape[src_idx++];
                 if (d != axis && src_dim != 1) {
                     return false;
                 }
@@ -85,12 +89,7 @@ inline bool has_uniform_indices_along_non_scatter_axes(const ov::Output<ov::Node
         if (src_shape.rank() != dst_shape.rank()) {
             return false;
         }
-        for (int64_t d = 0; d < dst_rank; ++d) {
-            if (d != axis && src_shape[d] != 1) {
-                return false;
-            }
-        }
-        return true;
+        return are_non_scatter_dims_unit(src_shape, dst_rank, axis);
     }
 
     return false;
