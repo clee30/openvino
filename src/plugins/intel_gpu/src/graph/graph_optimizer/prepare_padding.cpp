@@ -6,11 +6,13 @@
 
 #include "col2im_inst.h"
 #include "convolution_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
 #include "pooling_inst.h"
 #include "program_node.h"
+#include "rms_inst.h"
 #include "sliding_window_utils.hpp"
 
 using namespace cldnn;
@@ -133,7 +135,14 @@ void prepare_padding::run(program& p) {
                 continue;
             }
 
-            auto add_required_padding = [&p](program_node& node, padding& needed_padding) {
+            auto has_fused_dynamic_quantize = [](const program_node& n) {
+                const auto& fused = n.get_fused_primitives();
+                return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+                    return f_desc.is_type<dynamic_quantize>();
+                });
+            };
+
+            auto add_required_padding = [&p, &has_fused_dynamic_quantize](program_node& node, padding& needed_padding) {
                 // Add extra reorder for cldnn primitive to handle required padding if needed
                 auto& input = node.get_dependency(0);
                 bool is_usr_onednn = false;
@@ -143,8 +152,9 @@ void prepare_padding::run(program& p) {
                     }
                 }
 
-                if ((input.get_preferred_impl_type() == impl_types::onednn || is_usr_onednn) && node.get_preferred_impl_type() == impl_types::ocl &&
-                    static_cast<bool>(needed_padding)) {
+                const bool input_disallows_output_padding = (input.is_type<rms>() || input.is_type<mvn>()) && has_fused_dynamic_quantize(input);
+                if ((input.get_preferred_impl_type() == impl_types::onednn || is_usr_onednn || input_disallows_output_padding) &&
+                    node.get_preferred_impl_type() == impl_types::ocl && static_cast<bool>(needed_padding)) {
                     auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + input.id(), input.id(), input.get_output_layout());
                     auto& new_reorder_node = p.get_or_create(new_reorder);
                     p.add_intermediate(new_reorder_node, node, input);
@@ -318,8 +328,13 @@ void prepare_padding::run(program& p) {
 
         // WA to add reorder between MVN and Convolution or between col2im and Convolution
         // because Conv need input_node data with padding but MVN opt with default format and col2im do not support padding.
+        const bool rms_has_fused_dq =
+            conv_input_node.is_type<rms>() &&
+            std::any_of(conv_input_node.get_fused_primitives().begin(), conv_input_node.get_fused_primitives().end(), [](const fused_primitive_desc& f_desc) {
+                return f_desc.is_type<dynamic_quantize>();
+            });
         if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_input_node.get_output_layout().format)) {
-            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>()) {
+            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() || rms_has_fused_dq) {
                 auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + conv_input_node.id(),
                                                              conv_input_node.id(),
                                                              conv_input_node.get_output_layout());

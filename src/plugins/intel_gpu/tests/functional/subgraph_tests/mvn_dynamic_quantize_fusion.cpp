@@ -15,6 +15,7 @@
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/split.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -479,6 +480,82 @@ TEST(smoke_MVNDynamicQuantizeFusion, PostDqActivationNotFused) {
     for (size_t r = 0; r < rows; ++r) {
         for (size_t i = 0; i < row; ++i) {
             EXPECT_EQ(result[r * row + i], (i % 2 == 0) ? 127 : 0) << "mismatch at row " << r << " idx " << i;
+        }
+    }
+}
+
+// Regression: a feature split/crop ([2, 32, 1024] -> [2, 16, 1024]) feeding fused MVN+DynamicQuantize
+// must not be turned into a padded in-place view by prepare_buffer_fusing.
+TEST(smoke_MVNDynamicQuantizeFusion, FeatureSplitFeedsFusedMvnDq) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t batch = 2;
+    constexpr size_t full_features = 32;
+    constexpr size_t half_features = 16;
+    constexpr size_t row = 1024;
+    constexpr size_t group_size = 128;
+    const ov::Shape in_shape{batch, full_features, row};
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(in_shape));
+    auto split_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto split = std::make_shared<ov::op::v1::Split>(input, split_axis, 2);
+
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto mvn = std::make_shared<ov::op::v6::MVN>(split->output(1), axes, true, 1e-6, ov::op::MVNEpsMode::INSIDE_SQRT);
+
+    ov::op::internal::DynamicQuantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.group_sizes = {1, 1, group_size};
+    attrs.scales_zp_output_order = {0, 1, 2};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    attrs.precomputed_reduction = true;
+    attrs.precomputed_reduction_dt = ov::element::i32;
+
+    auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(mvn, attrs);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dq->output(0), dq->output(1), dq->output(2), split->output(0)}, ov::ParameterVector{input});
+
+    auto compiled = core.compile_model(model, device);
+
+    size_t dq_count = 0;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find("layerType");
+        if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+            dq_count++;
+        }
+    }
+    EXPECT_EQ(dq_count, 0u);
+
+    ov::Tensor input_tensor(ov::element::f16, in_shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t f = 0; f < full_features; ++f) {
+            for (size_t i = 0; i < row; ++i) {
+                const float v = (f < half_features) ? ((i % 2 == 0) ? -3.0f : 3.0f) : ((i % 2 == 0) ? 1.0f : -1.0f);
+                input_data[(b * full_features + f) * row + i] = ov::float16(v);
+            }
+        }
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(input_tensor);
+    req.infer();
+
+    const auto* payload = req.get_output_tensor(0).data<const int8_t>();
+    const auto* reduction = req.get_output_tensor(2).data<const int32_t>();
+    const size_t total_rows = batch * half_features;
+    const size_t groups = row / group_size;
+    for (size_t r = 0; r < total_rows; ++r) {
+        for (size_t g = 0; g < groups; ++g) {
+            for (size_t i = 0; i < group_size; ++i) {
+                const int8_t got = payload[r * row + g * group_size + i];
+                const int8_t expected = (i % 2 == 0) ? 127 : -127;
+                EXPECT_EQ(got, expected) << "row " << r << " group " << g << " idx " << i;
+            }
+            EXPECT_EQ(reduction[r * groups + g], 0) << "reduction mismatch at row " << r << " group " << g;
         }
     }
 }

@@ -20,6 +20,7 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -706,6 +707,92 @@ TEST(smoke_RMSDynamicQuantizeFusionSymI8, MixedPrecisionF32InF16OutStaysUnfused)
             EXPECT_EQ(payload[r * row + i], 32) << "expected half-rounded payload 32 at row " << r << " idx " << i;
         }
         EXPECT_EQ(reduction[r], 4191) << "expected half-arithmetic block sum 4191 at row " << r;
+    }
+}
+
+// Regression: a feature split/crop ([2, 32, 1024] -> [2, 16, 1024]) feeding fused RMS+DynamicQuantize
+// must not be turned into a padded in-place view by prepare_buffer_fusing (which would cause
+// RMSKernelBfyxOpt::Validate to reject the fused node and fail compilation).
+TEST(smoke_RMSDynamicQuantizeFusionSymI8, FeatureSplitFeedsFusedRmsDq) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t batch = 2;
+    constexpr size_t full_features = 32;
+    constexpr size_t half_features = 16;
+    constexpr size_t row = 1024;
+    constexpr size_t group_size = 128;
+    const ov::Shape in_shape{batch, full_features, row};
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(in_shape));
+    auto split_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto split = std::make_shared<ov::op::v1::Split>(input, split_axis, 2);
+
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto squared = std::make_shared<ov::op::v1::Power>(split->output(1), ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f}));
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(squared, axes, true);
+    auto mean_with_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1e-6f}));
+    auto inv_rms = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0f}),
+                                                        std::make_shared<ov::op::v0::Sqrt>(mean_with_eps));
+    ov::Output<ov::Node> activation{std::make_shared<ov::op::v1::Multiply>(split->output(1), inv_rms)};
+
+    ov::op::internal::DynamicQuantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.group_sizes = {1, 1, group_size};
+    attrs.scales_zp_output_order = {0, 1, 2};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    attrs.precomputed_reduction = true;
+    attrs.precomputed_reduction_dt = ov::element::i32;
+
+    auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(activation, attrs);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dq->output(0), dq->output(1), dq->output(2), split->output(0)}, ov::ParameterVector{input});
+
+    auto compiled = core.compile_model(model, device);
+
+    size_t dq_count = 0;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find("layerType");
+        if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+            dq_count++;
+        }
+    }
+    EXPECT_EQ(dq_count, 0u);
+
+    ov::Tensor input_tensor(ov::element::f16, in_shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t f = 0; f < full_features; ++f) {
+            for (size_t i = 0; i < row; ++i) {
+                // Distinct values in first half (-1) vs second half (+1 / +2) verify crop offset & stride.
+                const float v = (f < half_features) ? -1.0f : ((i % 2 == 0) ? 1.0f : 2.0f);
+                input_data[(b * full_features + f) * row + i] = ov::float16(v);
+            }
+        }
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(input_tensor);
+    req.infer();
+
+    const auto* payload = req.get_output_tensor(0).data<const int8_t>();
+    const auto* reduction = req.get_output_tensor(2).data<const int32_t>();
+    const size_t total_rows = batch * half_features;
+    const size_t groups = row / group_size;
+    // Second half has alternating 1.0 and 2.0 -> normalized ratio 1:2 -> quantized +64 / +127.
+    for (size_t r = 0; r < total_rows; ++r) {
+        for (size_t g = 0; g < groups; ++g) {
+            int32_t sum = 0;
+            for (size_t i = 0; i < group_size; ++i) {
+                const int8_t got = payload[r * row + g * group_size + i];
+                const int8_t expected = (i % 2 == 0) ? 64 : 127;
+                EXPECT_NEAR(got, expected, 1) << "row " << r << " group " << g << " idx " << i;
+                sum += got;
+            }
+            EXPECT_EQ(reduction[r * groups + g], sum) << "reduction mismatch at row " << r << " group " << g;
+        }
     }
 }
 

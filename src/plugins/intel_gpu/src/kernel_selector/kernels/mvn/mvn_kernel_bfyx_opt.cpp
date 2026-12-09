@@ -213,8 +213,13 @@ bool MVNKernelBfyxOpt::Validate(const Params& p) const {
     // The work group must own whole blocks (see get_dq_split).
     const bool has_block_layout = get_dq_split(data_set_size, group_size, get_max_lws(params)).items_num != 0;
 
+    const auto unpadded = [](const DataTensor& t) {
+        return std::all_of(t.GetDims().begin(), t.GetDims().end(), [](const auto& d) {
+            return !d.pad.is_dynamic && d.pad.before == 0 && d.pad.after == 0;
+        });
+    };
     const auto dq_input_dt = get_last_post_op_dtype(params, params.inputs[0].GetDType());
-    const bool supported = has_block_layout && dq_input_dt == params.inputs[0].GetDType() &&
+    const bool supported = has_block_layout && dq_input_dt == params.inputs[0].GetDType() && unpadded(params.inputs[0]) && unpadded(params.outputs[0]) &&
                            (data_set_size / group_size) * data_sets_count == dq.output_tensors[1].LogicalSize() && params.mvnNormalizeVariance &&
                            !params.has_dynamic_tensors() && dq.output_tensors.size() == (dq_attrs.precomputed_reduction ? 3U : 2U) &&
                            dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
