@@ -267,10 +267,6 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
                     // Same floor as the standalone dynamic_quantize kernels use for the block amax.
                     MakeJitConstant("QUANT_INPUT_MIN_ABS", "0.003h"),
                 });
-                // The unfused pair stores the row as bf16 and the quantize reads it back.
-                if (dq_input_dt == Datatype::BF16) {
-                    jit.AddConstant(MakeJitConstant("DQ_ROUND_TO_BF16", "1"));
-                }
                 // The asymmetric weight path needs the i32 sum of each block's quantized values.
                 if (dq_attrs.precomputed_reduction) {
                     OPENVINO_ASSERT(dq.output_tensors.size() == 3,

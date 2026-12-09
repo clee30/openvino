@@ -547,6 +547,99 @@ TEST(smoke_RMSDynamicQuantizeFusionSymI8, BF16PrePostOpRoundingCancellation) {
     }
 }
 
+// Regression: for f16 rows, fused RMS/DynamicQuantize must preserve f16 storage rounding even when
+// DynamicQuantize is the only post-op and compute scale/product arithmetic in half, matching
+// standalone DynamicQuantize (e.g., half 127/1.009765625 = 125.75, 0.258544921875*125.75 = 32.5 -> 32,
+// block sum 4191 vs float 33 / 4318).
+TEST(smoke_RMSDynamicQuantizeFusionSymI8, F16QuantizeArithmeticMatchesUnfused) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    constexpr size_t rows = 2;
+    constexpr size_t row = 128;
+    const ov::Shape shape{rows, row};
+
+    std::vector<float> gamma(row, 0.258544921875f);
+    gamma[0] = 1.009765625f;
+
+    auto build_model = [&](bool expose_activation) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(shape));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto squared = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f}));
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(squared, axes, true);
+        auto mean_with_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1e-6f}));
+        auto inv_rms = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0f}),
+                                                            std::make_shared<ov::op::v0::Sqrt>(mean_with_eps));
+        ov::Output<ov::Node> activation{std::make_shared<ov::op::v1::Multiply>(input, inv_rms)};
+        activation =
+            ov::Output<ov::Node>{std::make_shared<ov::op::v1::Multiply>(activation, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{row}, gamma))};
+
+        ov::op::internal::DynamicQuantize::Attributes attrs;
+        attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+        attrs.quantization_dt = ov::element::i8;
+        attrs.scale_dt = ov::element::f16;
+        attrs.group_sizes = {1, row};
+        attrs.scales_zp_output_order = {0, 1};
+        attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+        attrs.precomputed_reduction = true;
+        attrs.precomputed_reduction_dt = ov::element::i32;
+
+        auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(activation, attrs);
+        ov::OutputVector results{dq->output(0), dq->output(1), dq->output(2)};
+        if (expose_activation) {
+            results.push_back(activation);
+        }
+        return std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+    };
+
+    auto fused_compiled = core.compile_model(build_model(false), device);
+    auto unfused_compiled = core.compile_model(build_model(true), device);
+
+    auto count_dq = [](const ov::CompiledModel& cm) {
+        size_t count = 0;
+        for (const auto& node : cm.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            const auto it = rt_info.find("layerType");
+            if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+                count++;
+            }
+        }
+        return count;
+    };
+    EXPECT_EQ(count_dq(fused_compiled), 0u);
+    EXPECT_EQ(count_dq(unfused_compiled), 1u);
+
+    ov::Tensor input_tensor(ov::element::f16, shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    std::fill(input_data, input_data + rows * row, ov::float16(1.0f));
+
+    auto fused_req = fused_compiled.create_infer_request();
+    fused_req.set_input_tensor(input_tensor);
+    fused_req.infer();
+
+    auto unfused_req = unfused_compiled.create_infer_request();
+    unfused_req.set_input_tensor(input_tensor);
+    unfused_req.infer();
+
+    const auto* fused_payload = fused_req.get_output_tensor(0).data<const int8_t>();
+    const auto* unfused_payload = unfused_req.get_output_tensor(0).data<const int8_t>();
+    const auto* fused_scale = fused_req.get_output_tensor(1).data<const ov::float16>();
+    const auto* unfused_scale = unfused_req.get_output_tensor(1).data<const ov::float16>();
+    const auto* fused_red = fused_req.get_output_tensor(2).data<const int32_t>();
+    const auto* unfused_red = unfused_req.get_output_tensor(2).data<const int32_t>();
+
+    for (size_t i = 0; i < rows * row; ++i) {
+        EXPECT_EQ(fused_payload[i], unfused_payload[i]) << "payload mismatch at index " << i;
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_EQ(fused_payload[r * row], 127) << "expected lane 0 payload 127 at row " << r;
+        EXPECT_EQ(fused_payload[r * row + 1], 32) << "expected half-rounded payload 32 at row " << r;
+        EXPECT_EQ(static_cast<float>(fused_scale[r]), static_cast<float>(unfused_scale[r])) << "scale mismatch at row " << r;
+        EXPECT_EQ(fused_red[r], unfused_red[r]) << "precomputed reduction mismatch at row " << r;
+        EXPECT_EQ(fused_red[r], 4191) << "expected exact half-arithmetic block sum 4191 at row " << r;
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_RMSDynamicQuantizeFusionSymI8,
                          RMSDynamicQuantizeFusionSymI8,
                          ::testing::ValuesIn(sym_i8_cases),

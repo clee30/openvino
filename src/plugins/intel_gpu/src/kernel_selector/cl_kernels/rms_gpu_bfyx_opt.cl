@@ -399,7 +399,7 @@ KERNEL(rms_gpu_bfyx_opt)(
 #if defined(DQ_I8_GROUP_SIZE) && !RMS_FEATURE_AXIS
     // One sub group covers exactly one block; the block max is a sub group reduction.
     {
-        NORMALIZED_TYPE block_max = (NORMALIZED_TYPE)QUANT_INPUT_MIN_ABS;
+        DQ_FUSED_OUT_COMPUTE_TYPE block_max = (DQ_FUSED_OUT_COMPUTE_TYPE)QUANT_INPUT_MIN_ABS;
         for (uint i = 0; i < items_num; i++) {
             const uint dq_idx = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
         #if ELEMENTWISE_AFFINE
@@ -415,22 +415,24 @@ KERNEL(rms_gpu_bfyx_opt)(
             normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_IN_COMPUTE_TYPE(TO_DQ_FUSED_IN_TYPE(normalized)));
             LAST_DIM = dq_idx;
             FUSED_OPS;
-            normalized = TO_NORMALIZED_TYPE(DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT));
+            const DQ_FUSED_OUT_COMPUTE_TYPE dq_val = DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(FUSED_OPS_RESULT);
+        #else
+            // Preserve the unfused RMS storage rounding (f16/bf16/f32) before quantization.
+            const DQ_FUSED_OUT_COMPUTE_TYPE dq_val = DECODE_DQ_FUSED_OUT_COMPUTE_TYPE(TO_DQ_FUSED_OUT_TYPE(normalized));
         #endif
-        #if defined(DQ_ROUND_TO_BF16)
-            normalized = _convert_as_bfloat16_float(_convert_bfloat16_as_ushort(normalized));
-        #endif
-            data[i] = normalized;
-            block_max = fmax(block_max, fabs(normalized));
+            data[i] = TO_NORMALIZED_TYPE(dq_val);
+            block_max = fmax(block_max, fabs(dq_val));
         }
-        const NORMALIZED_TYPE block_scale = (NORMALIZED_TYPE)QUANT_OUTPUT_MAX / sub_group_reduce_max(block_max);
+        const DQ_FUSED_OUT_COMPUTE_TYPE block_scale =
+            (DQ_FUSED_OUT_COMPUTE_TYPE)QUANT_OUTPUT_MAX / sub_group_reduce_max(block_max);
 #if defined(GENERATE_PRECOMPUTED_REDUCTION)
         // The asymmetric weight path needs the sum of the quantized values of the block.
         int block_reduction = 0;
 #endif
         for (uint i = 0; i < items_num; i++) {
             const uint dq_idx = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
-            const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(data[i] * block_scale);
+            const DQ_FUSED_OUT_COMPUTE_TYPE dq_val = TO_DQ_FUSED_OUT_COMPUTE_TYPE(data[i]);
+            const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(dq_val * block_scale);
             output[output_data_offset + dq_idx] = quantized;
         #if defined(GENERATE_PRECOMPUTED_REDUCTION)
             block_reduction += (int)quantized;
