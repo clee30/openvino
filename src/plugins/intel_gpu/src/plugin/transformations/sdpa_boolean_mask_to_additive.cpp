@@ -27,7 +27,8 @@ using namespace ov::pass::pattern;
 using ov::pass::operator|;
 
 SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
-    const auto mask_m = any_input(type_matches(ov::element::boolean));
+    // The kernels skip a mask of rank below 2 (a placeholder), so such a mask is not taken.
+    const auto mask_m = any_input(type_matches(ov::element::boolean) && rank_more_than(1));
     // The GPU SDPA takes the output shape from the query, so a mask that broadcasts the scores to more rows is not taken.
     const auto mask_keeps_query_rows = ov::pass::pattern::op::Predicate([](const ov::Output<ov::Node>& out) {
         const auto& query_ps = out.get_node_shared_ptr()->get_input_partial_shape(0);
@@ -43,15 +44,15 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
         return true;
     });
     const auto scores_et_m = type_matches_any({ov::element::f16, ov::element::bf16}) && mask_keeps_query_rows;
-    // The kernels divide the mask by the scale, so only a constant non-zero scale is taken.
+    // The kernels divide the mask by the scale, so only a constant positive scale is taken.
     const auto scale_m = any_input([](const ov::Output<ov::Node>& out) {
         const auto scale = ov::util::get_constant_from_source(out);
         if (!scale) {
             return false;
         }
         const auto values = scale->cast_vector<float>();
-        return std::none_of(values.begin(), values.end(), [](float v) {
-            return v == 0.F;
+        return std::all_of(values.begin(), values.end(), [](float v) {
+            return v > 0.F;
         });
     });
 

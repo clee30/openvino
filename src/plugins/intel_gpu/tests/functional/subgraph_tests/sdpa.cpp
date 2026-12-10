@@ -872,6 +872,10 @@ protected:
 };
 
 TEST_F(SDPABooleanMaskFusionSink, DecodeWithPerHeadSink) {
+    // Without XMX the plugin decomposes an SDPA with a sink.
+    const auto capabilities = core->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    if (std::find(capabilities.cbegin(), capabilities.cend(), ov::intel_gpu::capability::HW_MATMUL) == capabilities.cend())
+        GTEST_SKIP();
     create_model();
     const ScopedSdpaMicroDisabled sdpa_micro_disabled;
     run();
