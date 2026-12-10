@@ -5,6 +5,7 @@
 #include "sdpa_boolean_mask_to_additive.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -44,7 +45,7 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
         return true;
     });
     const auto scores_et_m = type_matches_any({ov::element::f16, ov::element::bf16}) && mask_keeps_query_rows;
-    // The kernels divide the mask by the scale, so only a constant positive scale is taken.
+    // The kernels divide the mask by the scale, so only a constant positive scale with a finite inverse is taken.
     const auto scale_m = any_input([](const ov::Output<ov::Node>& out) {
         const auto scale = ov::util::get_constant_from_source(out);
         if (!scale) {
@@ -52,7 +53,7 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
         }
         const auto values = scale->cast_vector<float>();
         return std::all_of(values.begin(), values.end(), [](float v) {
-            return v > 0.F;
+            return v > 0.F && std::isfinite(1.F / v);
         });
     });
 

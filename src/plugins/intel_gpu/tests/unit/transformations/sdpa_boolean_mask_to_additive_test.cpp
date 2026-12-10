@@ -315,6 +315,14 @@ TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsNegativeConstantScale) {
     model = getModel(spec);
 }
 
+TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsSubnormalBF16Scale) {
+    SDPAGraph spec;
+    spec.scores_et = ov::element::bf16;
+    spec.extras = ExtraInputs::scale;
+    spec.scale_value = 1e-39f;
+    model = getModel(spec);
+}
+
 TEST_F(SDPABooleanMaskToAdditiveNotAppliedTests, SkipsScalarMask) {
     SDPAGraph spec;
     spec.mask_shape = ov::PartialShape{};
